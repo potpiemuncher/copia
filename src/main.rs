@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewWindow, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
 
 const TRAY_ID: &str = "copia";
 
@@ -40,7 +40,8 @@ impl Snapshot {
     }
 }
 
-/// Where the tray icon is, in physical pixels, so the popover can sit by it.
+/// Where the tray icon is, in logical points on macOS and physical pixels elsewhere,
+/// so the popover can sit by it.
 #[derive(Clone, Copy)]
 struct Anchor {
     centre_x: f64,
@@ -94,22 +95,17 @@ fn fit(window: WebviewWindow, shared: State<Shared>, width: f64, height: f64) {
     place(&window, &shared);
 }
 
-/// Put the popover by the tray icon (or in a corner when there is no click
-/// position), on the monitor that icon is on.
-fn place(window: &WebviewWindow, shared: &Shared) {
-    let anchor = *shared.anchor.lock().unwrap();
-    let (logical_width, logical_height) = *shared.size.lock().unwrap();
-    let monitor = anchor
-        .and_then(|a| window.monitor_from_point(a.centre_x, a.top).ok().flatten())
-        .or_else(|| window.primary_monitor().ok().flatten());
-    let Some(monitor) = monitor else { return };
-    let scale = monitor.scale_factor();
-    // The size the window will have on that monitor, not the size it has now.
-    let (width, height) = (logical_width * scale, logical_height * scale);
-    let (left, top) = (monitor.position().x as f64, monitor.position().y as f64);
-    let (right, bottom) = (left + monitor.size().width as f64, top + monitor.size().height as f64);
-    let margin = 8.0 * scale;
-
+/// Compute the popover's top-left `(x, y)` inside `bounds = (left, top, right, bottom)`
+/// given `anchor`, `size = (width, height)`, and `margin` — all in the same
+/// coordinate unit (logical points on macOS, physical pixels elsewhere).
+fn popover_origin(
+    anchor: Option<Anchor>,
+    bounds: (f64, f64, f64, f64),
+    size: (f64, f64),
+    margin: f64,
+) -> (f64, f64) {
+    let (left, top, right, bottom) = bounds;
+    let (width, height) = size;
     let (x, y) = match anchor {
         // Tray at the top of the screen (macOS, some Linux): hang below it.
         Some(a) if a.top < top + (bottom - top) / 2.0 => (a.centre_x - width / 2.0, a.bottom + margin / 2.0),
@@ -120,7 +116,168 @@ fn place(window: &WebviewWindow, shared: &Shared) {
     };
     let x = x.clamp(left + margin, (right - width - margin).max(left + margin));
     let y = y.clamp(top, (bottom - height - margin).max(top));
-    let _ = window.set_position(PhysicalPosition::new(x, y));
+    (x, y)
+}
+
+/// Put the popover by the tray icon (or in a corner when there is no click
+/// position), on the monitor that icon is on.
+fn place(window: &WebviewWindow, shared: &Shared) {
+    let anchor = *shared.anchor.lock().unwrap();
+    let (logical_width, logical_height) = *shared.size.lock().unwrap();
+    let monitor = anchor
+        .and_then(|a| window.monitor_from_point(a.centre_x, a.top).ok().flatten())
+        .or_else(|| window.primary_monitor().ok().flatten());
+    let Some(monitor) = monitor else { return };
+    let scale = monitor.scale_factor();
+
+    #[cfg(target_os = "macos")]
+    {
+        // On macOS, `monitor_from_point`, `Anchor`, and `LogicalPosition` all
+        // operate in global logical points; `set_position(PhysicalPosition)`
+        // would rescale by the window's *previous* monitor's scale factor.
+        let left = monitor.position().x as f64 / scale;
+        let top = monitor.position().y as f64 / scale;
+        let right = left + monitor.size().width as f64 / scale;
+        let bottom = top + monitor.size().height as f64 / scale;
+        let (x, y) = popover_origin(
+            anchor,
+            (left, top, right, bottom),
+            (logical_width, logical_height),
+            8.0,
+        );
+        let _ = window.set_position(tauri::LogicalPosition::new(x, y));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        // The size the window will have on that monitor, not the size it has now.
+        let (width, height) = (logical_width * scale, logical_height * scale);
+        let (left, top) = (monitor.position().x as f64, monitor.position().y as f64);
+        let (right, bottom) = (left + monitor.size().width as f64, top + monitor.size().height as f64);
+        let (x, y) = popover_origin(anchor, (left, top, right, bottom), (width, height), 8.0 * scale);
+        let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy)]
+struct LogicalMonitor {
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+    scale: f64,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl LogicalMonitor {
+    fn contains(&self, x: f64, y: f64) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+}
+
+/// Find the scale factor tray-icon used to produce `position` and `size` on macOS.
+/// Dividing the raw rect by each monitor's own scale finds every display whose
+/// logical bounds contain its centre. When a mixed-scale layout creates an overlap
+/// (for instance, a 2x Retina display `[0, 1512)` beside a 1x display `[1512, 3432)`
+/// gives raw x in `[1512, 3024)` that falls inside both displays under their own
+/// scales), pick the candidate closest to the cursor (or closest to a 24pt menubar
+/// height if the cursor position is unavailable).
+#[cfg(any(target_os = "macos", test))]
+fn macos_tray_scale(
+    position: (f64, f64),
+    size: (f64, f64),
+    monitors: &[LogicalMonitor],
+    cursor_logical: Option<(f64, f64)>,
+    fallback_scale: f64,
+) -> f64 {
+    let raw_cx = position.0 + size.0 / 2.0;
+    let raw_cy = position.1 + size.1 / 2.0;
+    let matches: Vec<&LogicalMonitor> = monitors
+        .iter()
+        .filter(|m| m.scale > 0.0 && m.contains(raw_cx / m.scale, raw_cy / m.scale))
+        .collect();
+
+    if matches.len() == 1 {
+        return matches[0].scale;
+    }
+    if matches.len() > 1 {
+        let best = if let Some((mx, my)) = cursor_logical {
+            matches.into_iter().min_by(|a, b| {
+                let da = (raw_cx / a.scale - mx).hypot(raw_cy / a.scale - my);
+                let db = (raw_cx / b.scale - mx).hypot(raw_cy / b.scale - my);
+                da.total_cmp(&db)
+            })
+        } else {
+            matches.into_iter().min_by(|a, b| {
+                let ha = (size.1 / a.scale - 24.0).abs();
+                let hb = (size.1 / b.scale - 24.0).abs();
+                ha.total_cmp(&hb)
+            })
+        };
+        if let Some(m) = best {
+            return m.scale;
+        }
+    }
+    fallback_scale
+}
+
+fn tray_anchor(app: &AppHandle, rect: &tauri::Rect) -> Anchor {
+    let position = rect.position.to_physical::<f64>(1.0);
+    let size = rect.size.to_physical::<f64>(1.0);
+
+    #[cfg(target_os = "macos")]
+    {
+        let primary_scale = app
+            .primary_monitor()
+            .ok()
+            .flatten()
+            .map(|m| m.scale_factor())
+            .unwrap_or(1.0);
+        let monitors: Vec<LogicalMonitor> = app
+            .available_monitors()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| {
+                let s = m.scale_factor();
+                let left = m.position().x as f64 / s;
+                let top = m.position().y as f64 / s;
+                LogicalMonitor {
+                    left,
+                    top,
+                    right: left + m.size().width as f64 / s,
+                    bottom: top + m.size().height as f64 / s,
+                    scale: s,
+                }
+            })
+            .collect();
+        let cursor_logical = app
+            .cursor_position()
+            .ok()
+            .map(|c| (c.x / primary_scale, c.y / primary_scale));
+        let scale = macos_tray_scale(
+            (position.x, position.y),
+            (size.width, size.height),
+            &monitors,
+            cursor_logical,
+            primary_scale,
+        );
+        Anchor {
+            centre_x: (position.x + size.width / 2.0) / scale,
+            top: position.y / scale,
+            bottom: (position.y + size.height) / scale,
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        Anchor {
+            centre_x: position.x + size.width / 2.0,
+            top: position.y,
+            bottom: position.y + size.height,
+        }
+    }
 }
 
 fn show(app: &AppHandle) {
@@ -285,6 +442,107 @@ mod tests {
         assert!(clipped.ends_with('…'));
         assert_eq!(clip_utf16("short", WINDOWS_TOOLTIP_UNITS), "short");
     }
+
+    #[test]
+    fn popover_origin_sits_below_menubar_on_primary_and_secondary_displays() {
+        // Primary 2x Retina display in logical points: (0, 0) .. (1512, 982)
+        let anchor = Anchor { centre_x: 1200.0, top: 0.0, bottom: 24.0 };
+        let (x, y) = popover_origin(Some(anchor), (0.0, 0.0, 1512.0, 982.0), (320.0, 250.0), 8.0);
+        assert_eq!((x, y), (1040.0, 28.0));
+
+        // Secondary 1x display to the right: (1512, 0) .. (3432, 1080)
+        let right_anchor = Anchor { centre_x: 2900.0, top: 0.0, bottom: 24.0 };
+        let (x, y) = popover_origin(
+            Some(right_anchor),
+            (1512.0, 0.0, 3432.0, 1080.0),
+            (320.0, 250.0),
+            8.0,
+        );
+        assert_eq!((x, y), (2740.0, 28.0));
+
+        // Secondary display to the left and above (negative x and y)
+        let neg_anchor = Anchor { centre_x: -400.0, top: -1080.0, bottom: -1056.0 };
+        let (x, y) = popover_origin(
+            Some(neg_anchor),
+            (-1920.0, -1080.0, 0.0, 0.0),
+            (320.0, 250.0),
+            8.0,
+        );
+        assert_eq!((x, y), (-560.0, -1052.0));
+    }
+
+    #[test]
+    fn popover_origin_clamps_near_screen_edges_and_sits_above_bottom_tray() {
+        // Near right edge of a 1512pt display: clamped to right - width - margin = 1184
+        let right_edge = Anchor { centre_x: 1490.0, top: 0.0, bottom: 24.0 };
+        let (x, y) = popover_origin(Some(right_edge), (0.0, 0.0, 1512.0, 982.0), (320.0, 250.0), 8.0);
+        assert_eq!((x, y), (1184.0, 28.0));
+
+        // Near left edge: clamped to left + margin = 8
+        let left_edge = Anchor { centre_x: 20.0, top: 0.0, bottom: 24.0 };
+        let (x, y) = popover_origin(Some(left_edge), (0.0, 0.0, 1512.0, 982.0), (320.0, 250.0), 8.0);
+        assert_eq!((x, y), (8.0, 28.0));
+
+        // Bottom taskbar (Windows): sits above the tray icon
+        let bottom_tray = Anchor { centre_x: 1700.0, top: 1032.0, bottom: 1080.0 };
+        let (x, y) = popover_origin(Some(bottom_tray), (0.0, 0.0, 1920.0, 1080.0), (320.0, 250.0), 8.0);
+        assert_eq!((x, y), (1540.0, 778.0));
+    }
+
+    #[test]
+    fn macos_tray_scale_picks_status_item_display_without_cursor_when_unambiguous() {
+        let left_2x = LogicalMonitor { left: -1512.0, top: 0.0, right: 0.0, bottom: 982.0, scale: 2.0 };
+        let main_1x = LogicalMonitor { left: 0.0, top: 0.0, right: 1920.0, bottom: 1080.0, scale: 1.0 };
+        let monitors = [left_2x, main_1x];
+
+        // Status item at logical (-300, 0) on the 2x left display -> raw (-600, 0).
+        // Even with no cursor position, or cursor already on main_1x, only left_2x matches.
+        assert_eq!(
+            macos_tray_scale((-620.0, 0.0), (40.0, 48.0), &monitors, None, 1.0),
+            2.0
+        );
+        assert_eq!(
+            macos_tray_scale((-620.0, 0.0), (40.0, 48.0), &monitors, Some((100.0, 10.0)), 1.0),
+            2.0
+        );
+    }
+
+    #[test]
+    fn macos_tray_scale_disambiguates_mixed_scale_overlap_even_across_boundary() {
+        let primary_2x = LogicalMonitor { left: 0.0, top: 0.0, right: 1512.0, bottom: 982.0, scale: 2.0 };
+        let secondary_1x = LogicalMonitor { left: 1512.0, top: 0.0, right: 3432.0, bottom: 1080.0, scale: 1.0 };
+        let monitors = [primary_2x, secondary_1x];
+
+        // Click near right edge of primary_2x (logical x = 1400 -> raw x = 2800),
+        // while cursor has already crossed onto secondary_1x at x = 1520.
+        // Dividing raw x=2800 by 2.0 gives 1400 (distance 120pt); dividing by 1.0 gives 2800 (distance 1280pt).
+        assert_eq!(
+            macos_tray_scale((2780.0, 0.0), (40.0, 48.0), &monitors, Some((1520.0, 12.0)), 2.0),
+            2.0
+        );
+
+        // Click near left edge of secondary_1x (logical x = 1600 -> raw x = 1600),
+        // while cursor has crossed onto primary_2x at x = 1500.
+        // Dividing raw x=1600 by 1.0 gives 1600 (distance 100pt); dividing by 2.0 gives 800 (distance 700pt).
+        assert_eq!(
+            macos_tray_scale((1580.0, 0.0), (40.0, 24.0), &monitors, Some((1500.0, 12.0)), 2.0),
+            1.0
+        );
+
+        // Fallback without cursor_position: menubar height disambiguates (24px vs 48px/74px).
+        assert_eq!(
+            macos_tray_scale((1580.0, 0.0), (40.0, 24.0), &monitors, None, 2.0),
+            1.0
+        );
+        assert_eq!(
+            macos_tray_scale((2780.0, 0.0), (40.0, 48.0), &monitors, None, 1.0),
+            2.0
+        );
+        assert_eq!(
+            macos_tray_scale((2780.0, 0.0), (40.0, 74.0), &monitors, None, 1.0),
+            2.0
+        );
+    }
 }
 
 fn spawn_worker(app: AppHandle, wake: mpsc::Receiver<()>, demo: bool) {
@@ -420,13 +678,7 @@ fn main() {
                     } = event
                     {
                         let app = tray.app_handle();
-                        let position = rect.position.to_physical::<f64>(1.0);
-                        let size = rect.size.to_physical::<f64>(1.0);
-                        *app.state::<Shared>().anchor.lock().unwrap() = Some(Anchor {
-                            centre_x: position.x + size.width / 2.0,
-                            top: position.y,
-                            bottom: position.y + size.height,
-                        });
+                        *app.state::<Shared>().anchor.lock().unwrap() = Some(tray_anchor(app, &rect));
                         toggle(app);
                     }
                 })
