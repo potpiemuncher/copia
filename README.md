@@ -129,8 +129,10 @@ Copia stores nothing except an optional settings file (see [Settings](#settings)
   limits is close". On macOS it is a template image that follows the menubar
   colour; elsewhere bars are purple, amber below 50% and red below 20%.
 - Hover the icon for the numbers as text.
-- A provider marked **unverified** in the popover is one whose request or reply
-  code has not been run against a live account (currently OpenCode Go).
+- **The bars have a ruler**: week bars are marked in sevenths and month bars
+  at each week of a thirty-day month, so "39% left" also reads as a little
+  under three days' even share of the week's quota. The marks measure quota,
+  not time: when the quota resets is the line under the bar.
 - The popover follows the system light / dark theme, redraws its bars in
   system colours under Windows High Contrast, and exposes each bar to screen
   readers as a meter ("week: 39% left, resets in 3d").
@@ -144,9 +146,11 @@ says plainly what has and has not been checked.
 
 - **macOS (Apple silicon):** installed and run. The tray icon, the popover and
   its layout work.
-- **Claude, Codex and Antigravity:** fetched from live accounts. Claude
-  returned its 5-hour and weekly windows; Codex returned one weekly window;
-  Antigravity (`agy 1.5.16`) returned its Gemini and third-party model windows.
+- **Claude, Codex, Antigravity and OpenCode Go:** fetched from live accounts.
+  Claude returned its 5-hour and weekly windows; Codex returned one weekly
+  window; Antigravity (`agy 1.5.16`) returned its Gemini and third-party model
+  windows; OpenCode Go (`opencode 2.4.1`) returned its 5-hour, weekly and
+  monthly windows.
 - **Builds:** every change is compiled and tested on macOS, Windows and Linux,
   and the installers for all three are built by CI.
 
@@ -156,9 +160,15 @@ says plainly what has and has not been checked.
   do, please [say how it went](https://github.com/potpiemuncher/copia/issues/new/choose).
 - **macOS on Intel:** the download is a universal build, but it has only been
   run on Apple silicon.
-- **OpenCode Go:** follows OpenCode's own documentation, and the endpoint
-  answers as documented without a key, but it has never been run with a real
-  Go key. The app marks it "unverified".
+- **OpenCode Go direct HTTP path:** only the `opencode` v2 CLI path has been
+  run against a live account; `OPENCODE_API_KEY` and legacy `auth.json` HTTP
+  fetches have not been live-tested.
+- **OpenCode Go connected by API key only:** the CLI path was run with an
+  OpenCode account sign-in. Whether `opencode` reports Go usage when Go was
+  connected inside it with only an API key has not been checked; if no bars
+  appear, set `OPENCODE_API_KEY`.
+- **`opencode.cmd` on Windows:** an npm-installed `opencode` is looked for
+  but, like the rest of Windows, has not been run.
 
 **Known problems**
 
@@ -180,7 +190,7 @@ is sent only to the vendor it belongs to.
 | Claude | macOS Keychain item `Claude Code-credentials`, else `~/.claude/.credentials.json`. Each extra config folder: item `Claude Code-credentials-<8 hex of SHA-256 of the folder>`, else `<folder>/.credentials.json` | `api.anthropic.com/api/oauth/usage` |
 | Codex / ChatGPT | `~/.codex/auth.json` (or `$CODEX_HOME`) | `chatgpt.com/backend-api/wham/usage` |
 | Antigravity | Runs the signed-in `agy` CLI: `$ANTIGRAVITY_CLI_PATH`, else `PATH`, else `/opt/homebrew/bin`, `/usr/local/bin` or `~/.local/bin` (Windows: `%LOCALAPPDATA%\agy\bin\agy.exe`). Runs it only if there is a sign-in: `$AGY_ADC_AUTH` or `enableAdc` in `~/.gemini/config/config.json`, else on macOS the Keychain item `gemini` / account `antigravity` (only whether it exists; its secret is not read, so this does not prompt), else (Linux, Windows, or no Keychain) `~/.gemini/antigravity-cli/cache/onboarding.json` | `agy -p /usage --output-format json` |
-| OpenCode Go | `$OPENCODE_API_KEY`, else `~/.local/share/opencode/auth.json` | `opencode.ai/inference/go/v1/usage` |
+| OpenCode Go | `$OPENCODE_API_KEY`, else the signed-in `opencode` CLI (v2: `$OPENCODE_CLI_PATH`, else `PATH`, else `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, `~/.opencode/bin` or `~/.bun/bin`; Windows: `%LOCALAPPDATA%\Programs\opencode\opencode.exe`, `%USERPROFILE%\.opencode\bin\opencode.exe`, `%USERPROFILE%\.bun\bin\opencode.exe` or `%APPDATA%\npm\opencode.cmd`), else `~/.local/share/opencode/auth.json` | `opencode api get /api/experimental/usage/limits`, or `opencode.ai/inference/go/v1/usage` |
 
 Things to know:
 
@@ -200,10 +210,20 @@ Things to know:
   `open`/`xdg-open` stubs as a backstop; Windows has not been live-tested).
   Copia stops `agy` as soon as it asks for a sign-in rather than letting it
   wait for a code.
+- For Antigravity and OpenCode v2, Copia never reads or writes the
+  credential itself: it runs the vendor's own CLI (`agy`, `opencode`) and
+  reads the answer.
+  Those CLIs look after their own sign-in and may renew it while answering,
+  as they do whenever you use them.
 - OpenCode Go is the one provider with a vendor-documented usage endpoint, and
-  Copia follows that documentation, but it has not been run with a real Go
-  key. OpenCode v2 keeps credentials in a SQLite database Copia does not read,
-  so if `auth.json` is missing or stale, set `OPENCODE_API_KEY` to your Go key.
+  Copia follows that documentation. OpenCode v1 kept the Go key in
+  `auth.json`; OpenCode v2 keeps credentials in its own store, so Copia asks
+  the signed-in `opencode` CLI (`opencode api get
+  /api/experimental/usage/limits`) in a private temporary folder with
+  auto-update disabled (`OPENCODE_DISABLE_AUTOUPDATE=true`). Older `opencode`
+  versions without the v2 CLI are skipped cleanly. `OPENCODE_API_KEY` overrides
+  both. If `OPENCODE_CLI_PATH` is set but does not point to `opencode`, Copia
+  says so and does not fall back to `auth.json`.
 - **Not built yet:** OpenCode Zen balance, Cursor, Copilot. Use a
   custom command (below) or send a patch to `src/providers.rs`; a provider is
   one function.
@@ -252,6 +272,10 @@ and its bar shows why. Because these commands run on every refresh, on macOS
 and Linux Copia runs them only when `config.json` and its folder belong to you
 and cannot be written by group or others (`chmod go-w`); otherwise it skips
 them and says so in the popover.
+
+A custom label that names one whole week (`week`, `weekly`, `wk`, `7d`) or
+month (`month`, `monthly`, `mth`, `30d`) as a word of its own gets the matching
+ruler ticks; "2 weeks" or "weekend" does not.
 
 ## Build from source
 
@@ -311,7 +335,9 @@ src/icon.rs        draws the tray icon's bars
 ui/index.html      the popover (plain HTML, CSS and JS, no build step)
 ui/style.css       its styles
 ui/app.js          its script (kept out of the HTML for the strict CSP)
+ui/tick-marks.js   day and week ruler positions for the bars
 ui/preview.js      demo stand-in so index.html can be opened in a browser
+tests/tick-marks.test.js   Node tests for those positions
 scripts/make_icons.py   regenerates icons/
 ```
 

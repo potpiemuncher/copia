@@ -147,7 +147,7 @@ fn check_private(_path: &std::path::Path, _file: &std::fs::File) -> Result<(), S
 }
 
 /// Providers nobody has run against a live account yet.
-const EXPERIMENTAL: [&str; 1] = ["opencode-go"];
+const EXPERIMENTAL: [&str; 0] = [];
 
 /// Ok(None) = not set up on this machine; Err = set up but the fetch failed.
 type Fetched = Result<Option<Vec<Quota>>, String>;
@@ -804,8 +804,11 @@ fn find_agy() -> Result<Option<PathBuf>, String> {
     find_agy_in(override_path.as_deref(), path_var.as_deref(), home.as_deref(), &fallbacks)
 }
 
-fn find_agy_in(
+fn find_cli_in(
+    override_var: &str,
+    cli_name: &str,
     override_path: Option<&std::ffi::OsStr>,
+    exe_names: &[&str],
     path_var: Option<&std::ffi::OsStr>,
     home: Option<&Path>,
     fallbacks: &[PathBuf],
@@ -816,17 +819,18 @@ fn find_agy_in(
             _ => PathBuf::from(raw),
         };
         if !is_executable_file(&path) {
-            return Err("ANTIGRAVITY_CLI_PATH does not point to agy".into());
+            return Err(format!("{override_var} does not point to {cli_name}"));
         }
         return Ok(Some(std::fs::canonicalize(&path).unwrap_or(path)));
     }
 
-    let exe = if cfg!(windows) { "agy.exe" } else { "agy" };
     if let Some(path_var) = path_var {
         for dir in std::env::split_paths(path_var) {
-            let candidate = dir.join(exe);
-            if is_executable_file(&candidate) {
-                return Ok(Some(std::fs::canonicalize(&candidate).unwrap_or(candidate)));
+            for exe in exe_names {
+                let candidate = dir.join(exe);
+                if is_executable_file(&candidate) {
+                    return Ok(Some(std::fs::canonicalize(&candidate).unwrap_or(candidate)));
+                }
             }
         }
     }
@@ -835,6 +839,16 @@ fn find_agy_in(
         .iter()
         .find(|p| is_executable_file(p))
         .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())))
+}
+
+fn find_agy_in(
+    override_path: Option<&std::ffi::OsStr>,
+    path_var: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+    fallbacks: &[PathBuf],
+) -> Result<Option<PathBuf>, String> {
+    let exe_names: &[&str] = if cfg!(windows) { &["agy.exe"] } else { &["agy"] };
+    find_cli_in("ANTIGRAVITY_CLI_PATH", "agy", override_path, exe_names, path_var, home, fallbacks)
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -855,9 +869,9 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-/// Private temporary directory used as `current_dir` for `agy` (and on Unix
-/// to hold failing `open`/`xdg-open` stubs as defense-in-depth against
-/// background browser launches).
+/// Private temporary directory used as `current_dir` for CLI probes (`agy`
+/// and `opencode`), and on Unix to hold failing `open`/`xdg-open` stubs as
+/// defense-in-depth against background browser launches.
 struct ProbeDir(PathBuf);
 
 impl ProbeDir {
@@ -874,7 +888,7 @@ impl ProbeDir {
             let seq = SEQ.fetch_add(1, Ordering::Relaxed);
             let r1 = RandomState::new().hash_one(seq);
             let r2 = RandomState::new().hash_one((pid, seq));
-            let path = base.join(format!("copia-agy-{r1:016x}{r2:016x}"));
+            let path = base.join(format!("copia-probe-{r1:016x}{r2:016x}"));
             #[cfg(unix)]
             let create_res = {
                 use std::os::unix::fs::DirBuilderExt;
@@ -1023,59 +1037,331 @@ fn antigravity_reset(value: &Value) -> Option<Value> {
 
 // ----------------------------------------------------------- OpenCode Go ---
 
-/// Endpoint and reply shape are OpenCode's documented ones
-/// (https://opencode.ai/docs, "Go" page: `GET /inference/go/v1/usage`), but
-/// nobody has run this against a live Go subscription yet.
-fn opencode_go() -> Fetched {
-    // The key is the Go API key. OpenCode v1 kept it in auth.json; v2 keeps
-    // credentials in a SQLite database Copia does not read, so v2-only users
-    // need OPENCODE_API_KEY set.
-    let key = std::env::var("OPENCODE_API_KEY").ok().filter(|k| !k.is_empty()).or_else(|| {
-        let data = match std::env::var_os("XDG_DATA_HOME") {
-            Some(dir) => PathBuf::from(dir),
-            None => dirs::home_dir()?.join(".local/share"),
-        };
-        let auth = read_json(data.join("opencode/auth.json"))?;
-        let entry = &auth["opencode-go"];
-        Some(entry["key"].as_str().or_else(|| entry["access"].as_str())?.to_string())
-    });
-    let Some(key) = key else {
-        return Ok(None);
-    };
+const OPENCODE_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Find the `opencode` CLI: `$OPENCODE_CLI_PATH` first, then `PATH`, then the
+/// folders a GUI app on macOS (which starts with a minimal `PATH`) or a
+/// user-local install on Windows would otherwise miss.
+fn find_opencode() -> Result<Option<PathBuf>, String> {
+    let override_path = std::env::var_os("OPENCODE_CLI_PATH");
+    let path_var = std::env::var_os("PATH");
+    let home = dirs::home_dir();
+
+    #[cfg(unix)]
+    let fallbacks: Vec<PathBuf> = [
+        Some(PathBuf::from("/opt/homebrew/bin/opencode")),
+        Some(PathBuf::from("/usr/local/bin/opencode")),
+        home.as_ref().map(|home| home.join(".local/bin/opencode")),
+        home.as_ref().map(|home| home.join(".opencode/bin/opencode")),
+        home.as_ref().map(|home| home.join(".bun/bin/opencode")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    #[cfg(windows)]
+    let fallbacks: Vec<PathBuf> = [
+        dirs::data_local_dir().map(|dir| dir.join("Programs").join("opencode").join("opencode.exe")),
+        home.as_ref().map(|home| home.join(".opencode").join("bin").join("opencode.exe")),
+        home.as_ref().map(|home| home.join(".bun").join("bin").join("opencode.exe")),
+        dirs::config_dir().map(|dir| dir.join("npm").join("opencode.cmd")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    find_opencode_in(
+        override_path.as_deref(),
+        path_var.as_deref(),
+        home.as_deref(),
+        &fallbacks,
+    )
+}
+
+fn find_opencode_in(
+    override_path: Option<&std::ffi::OsStr>,
+    path_var: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+    fallbacks: &[PathBuf],
+) -> Result<Option<PathBuf>, String> {
+    let exe_names: &[&str] =
+        if cfg!(windows) { &["opencode.exe", "opencode.cmd"] } else { &["opencode"] };
+    find_cli_in("OPENCODE_CLI_PATH", "opencode", override_path, exe_names, path_var, home, fallbacks)
+}
+
+/// Endpoint and reply shape are OpenCode's documented ones
+/// (https://opencode.ai/docs, "Go" page: `GET /inference/go/v1/usage`). When
+/// credentials live in OpenCode v2's own store instead of `auth.json`, ask the
+/// v2 CLI, which reports the same meters under `data.go`.
+fn opencode_go() -> Fetched {
+    // An explicit key always wins: it names the account to ask about.
+    if let Some(key) = std::env::var("OPENCODE_API_KEY").ok().filter(|key| !key.is_empty()) {
+        return opencode_go_http(&key);
+    }
+
+    // OpenCode v2 keeps credentials in a SQLite database Copia does not read,
+    // and exposes Go usage through its own CLI.
+    let mut cli_error = None;
+    if let Some(path) = find_opencode()? {
+        match opencode_go_cli(&path) {
+            Ok(Some(quotas)) => return Ok(Some(quotas)),
+            // The CLI is signed in without a Go subscription, or is an older
+            // version without `api get`; legacy auth.json may still name one.
+            Ok(None) => {}
+            Err(error) => cli_error = Some(error),
+        }
+    }
+
+    if let Some(key) = opencode_legacy_key() {
+        return opencode_go_http(&key);
+    }
+
+    match cli_error {
+        Some(error) => Err(error),
+        None => Ok(None),
+    }
+}
+
+/// The Go key OpenCode v1 left in `auth.json`.
+fn opencode_legacy_key() -> Option<String> {
+    let data = match std::env::var_os("XDG_DATA_HOME") {
+        Some(dir) => PathBuf::from(dir),
+        None => dirs::home_dir()?.join(".local/share"),
+    };
+    let auth = read_json(data.join("opencode/auth.json"))?;
+    let entry = &auth["opencode-go"];
+    Some(entry["key"].as_str().or_else(|| entry["access"].as_str())?.to_string())
+}
+
+/// Ask the signed-in OpenCode v2 CLI for the same meters.
+fn opencode_go_cli(path: &Path) -> Fetched {
+    use std::io::IsTerminal;
+    // In a terminal (`copia --print`), leave the CLI in the terminal's
+    // process group; see `run_limited`.
+    let own_group = !std::io::stdin().is_terminal();
+    let probe = ProbeDir::create()?;
+    let env = [("OPENCODE_DISABLE_AUTOUPDATE", OsString::from("true"))];
+    let path_str = path.to_string_lossy().into_owned();
+
+    // Older `opencode` releases (< v2) lack `api get /api/experimental/usage/limits`;
+    // skip them cleanly instead of surfacing a CLI usage error. Only an answer
+    // that is not a v2 version skips: a probe that could not run or timed out
+    // says nothing about the version, and treating it as "old" would make a
+    // signed-in provider vanish for that refresh.
+    let version_cmd = [path_str.clone(), "--version".into()];
+    let version = run_limited_with(
+        &version_cmd,
+        OPENCODE_VERSION_TIMEOUT,
+        own_group,
+        &env,
+        Some(&probe.0),
+        false,
+        None,
+    );
+    if !opencode_version_probe(version, path)? {
+        return Ok(None);
+    }
+
+    let command = [
+        path_str,
+        "api".into(),
+        "get".into(),
+        "/api/experimental/usage/limits".into(),
+    ];
+    let result =
+        run_limited_with(&command, CUSTOM_TIMEOUT, own_group, &env, Some(&probe.0), true, None);
+    opencode_go_from_run(result, path)
+}
+
+/// Whether the `opencode --version` run shows a v2 (or newer) CLI. `Err` when
+/// the probe itself did not finish, so the popover shows the failure.
+fn opencode_version_probe(
+    result: Result<CommandOutput, RunError>,
+    path: &Path,
+) -> Result<bool, String> {
+    match result {
+        Ok(out) => Ok(out.status.success()
+            && opencode_is_v2_or_newer(&String::from_utf8_lossy(&out.stdout))),
+        Err(RunError::TimedOut { .. }) => Err(format!(
+            "opencode --version took longer than {}s",
+            OPENCODE_VERSION_TIMEOUT.as_secs()
+        )),
+        Err(RunError::Failed(msg)) | Err(RunError::Interrupted(msg)) => {
+            Err(opencode_strip_path(&msg, path))
+        }
+    }
+}
+
+/// Error text names the CLI as "opencode", not by where it is installed.
+fn opencode_strip_path(text: &str, path: &Path) -> String {
+    let path_str = path.to_string_lossy();
+    if path_str.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(path_str.as_ref(), "opencode")
+    }
+}
+
+fn opencode_is_v2_or_newer(output: &str) -> bool {
+    let Some(line) = output.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        return false;
+    };
+    let mut parts = line.split_ascii_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let token = if first.eq_ignore_ascii_case("opencode") {
+        parts.next()
+    } else if first
+        .strip_prefix(['v', 'V'])
+        .unwrap_or(first)
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_digit)
+    {
+        Some(first)
+    } else {
+        None
+    };
+    let Some(version) = token else {
+        return false;
+    };
+    let version = version.strip_prefix(['v', 'V']).unwrap_or(version);
+    let mut segments = version.split('.');
+    let Some(Ok(major)) = segments.next().map(|s| s.parse::<u64>()) else {
+        return false;
+    };
+    let Some(minor) = segments.next() else {
+        return false;
+    };
+    // The minor part starts with a number; a pre-release tag may follow it
+    // ("2.0-beta.1").
+    minor.as_bytes().first().is_some_and(u8::is_ascii_digit) && major >= 2
+}
+
+fn opencode_cli_unsupported(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    // "HTTP 404 Not Found" is what a v2 CLI prints (exit 1) for a route its
+    // server does not have, so a v2 release from before the usage route
+    // existed lands here. That also means a later rename of the route hides
+    // the provider instead of reporting an error; the two cannot be told
+    // apart from the reply, and an error card for every user of an older v2
+    // is the worse outcome.
+    [
+        "http 404",
+        "unknown command",
+        "unknown subcommand",
+        "unrecognized subcommand",
+        "no directory or command named",
+        "invalid command",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
+fn opencode_go_from_run(result: Result<CommandOutput, RunError>, path: &Path) -> Fetched {
+    match result {
+        Ok(out) if out.status.success() => {
+            let reply: Value = serde_json::from_slice(&out.stdout)
+                .map_err(|error| format!("opencode output is not JSON: {error}"))?;
+            opencode_go_cli_reply(&reply)
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if opencode_cli_unsupported(&stderr) {
+                return Ok(None);
+            }
+            let stderr = opencode_strip_path(&stderr, path);
+            let detail: String = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+            let detail: String = detail.chars().take(120).collect();
+            if detail.is_empty() {
+                Err(format!("opencode exited with {}", out.status))
+            } else {
+                Err(format!("opencode: {detail}"))
+            }
+        }
+        Err(RunError::TimedOut { .. }) => {
+            Err(format!("opencode took longer than {}s", CUSTOM_TIMEOUT.as_secs()))
+        }
+        Err(RunError::Failed(msg)) | Err(RunError::Interrupted(msg)) => {
+            Err(opencode_strip_path(&msg, path))
+        }
+    }
+}
+
+fn opencode_go_cli_reply(reply: &Value) -> Fetched {
+    let Some(data) = reply.as_object().and_then(|obj| obj.get("data")) else {
+        return Err("unexpected opencode reply".into());
+    };
+    match data {
+        Value::Null => Ok(None),
+        Value::Object(obj) => match obj.get("go") {
+            Some(Value::Object(_)) => Ok(Some(opencode_go_quotas(reply))),
+            Some(Value::Null) => Ok(None),
+            // OpenCode v2.4.1 omits `go` when a Console workspace has no Go subscription.
+            None if obj.contains_key("workspace") => Ok(None),
+            _ => Err("unexpected opencode reply".into()),
+        },
+        _ => Err("unexpected opencode reply".into()),
+    }
+}
+
+fn opencode_go_http(key: &str) -> Fetched {
     let reply = send(
         agent()
             .get("https://opencode.ai/inference/go/v1/usage")
             .set("Authorization", &format!("Bearer {key}")),
     )
-    .map_err(|e| {
-        if e.starts_with("HTTP 401") {
+    .map_err(|error| {
+        if error.starts_with("HTTP 401") {
             "OpenCode did not accept this API key".to_string()
-        } else if e.starts_with("HTTP 403") {
+        } else if error.starts_with("HTTP 403") {
             "this key has no OpenCode Go subscription".to_string()
         } else {
-            e
+            error
         }
     })?;
     Ok(Some(opencode_go_quotas(&reply)))
 }
 
-/// `{"usage": {"rolling": {"status", "percent", "resetsAt"}, "weekly", "monthly"}}`
-/// where `percent` is 0–100 *used* and `resetsAt` is ISO-8601.
+/// OpenCode's meters: `rolling`, `weekly`, `monthly`, each with `percent`
+/// (0–100 *used*) and `resetsAt`. The v2 CLI nests them under `data.go`; the
+/// legacy HTTP endpoint uses `usage`.
 fn opencode_go_quotas(reply: &Value) -> Vec<Quota> {
+    let meters = match &reply["data"]["go"] {
+        go @ Value::Object(_) => go,
+        _ => &reply["usage"],
+    };
     let windows = [("rolling", "5h"), ("weekly", "week"), ("monthly", "month")];
     let mut quotas = Vec::new();
     for (key, label) in windows {
-        let meter = &reply["usage"][key];
+        let meter = &meters[key];
         if let Some(percent) = meter["percent"].as_f64() {
             quotas.push(Quota {
                 label: label.into(),
                 used: fraction(percent / 100.0),
-                resets_at: some(&meter["resetsAt"]),
+                resets_at: opencode_go_reset(&meter["resetsAt"]),
             });
         }
     }
     quotas
+}
+
+/// `Quota.resets_at` is epoch seconds or ISO-8601. The legacy HTTP endpoint
+/// sends ISO-8601, and the v2 CLI sends epoch milliseconds; convert those to
+/// epoch seconds. Zero and negative resets mean "no reset time".
+fn opencode_go_reset(value: &Value) -> Option<Value> {
+    match value {
+        Value::String(text) if !text.is_empty() => Some(value.clone()),
+        Value::Number(_) => {
+            let seconds = value.as_f64()?;
+            if !seconds.is_finite() || seconds <= 0.0 {
+                return None;
+            }
+            let seconds = if seconds >= 1_000_000_000_000.0 { seconds / 1000.0 } else { seconds };
+            Some(json!(seconds as u64))
+        }
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------- Custom ---
@@ -1435,18 +1721,29 @@ fn send(request: Request) -> Result<Value, String> {
     let code = response.status().as_u16();
     if code >= 400 {
         let text = response.body_mut().read_to_string().unwrap_or_default();
-        let detail: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let detail: String = detail.chars().take(100).collect();
-        return if detail.is_empty() || detail.starts_with('<') {
-            Err(format!("HTTP {code}"))
-        } else {
-            Err(format!("HTTP {code}: {detail}"))
-        };
+        return Err(http_error(code, &text));
     }
     response
         .body_mut()
         .read_json()
         .map_err(|e| format!("unreadable reply: {e}"))
+}
+
+/// What to show for a 4xx / 5xx reply. Callers match on the "HTTP 401" and
+/// "HTTP 403" prefixes, so those keep their shape.
+fn http_error(code: u16, body: &str) -> String {
+    // The vendor is asking us to slow down; its reply body adds nothing a
+    // person can act on, and the next timed refresh will try again.
+    if code == 429 {
+        return "rate limited — try again in a few minutes".into();
+    }
+    let detail: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let detail: String = detail.chars().take(100).collect();
+    if detail.is_empty() || detail.starts_with('<') {
+        format!("HTTP {code}")
+    } else {
+        format!("HTTP {code}: {detail}")
+    }
 }
 
 /// A 401 almost always means the CLI's token aged out; say how to fix it.
@@ -1675,6 +1972,339 @@ mod opencode_go_tests {
         let quotas = opencode_go_quotas(&reply);
         assert_eq!(quotas.len(), 1);
         assert_eq!(quotas[0].resets_at, None);
+    }
+
+    /// What `opencode api get /api/experimental/usage/limits` prints on
+    /// OpenCode v2: meters under `data.go`, resets in epoch milliseconds.
+    #[test]
+    fn opencode_go_v2_cli_reply() {
+        let reply = json!({ "location": { "directory": "/home/me" }, "data": { "go": {
+            "rolling": { "percent": 0, "limited": false, "resetsAt": 1_795_527_276_960u64 },
+            "weekly": { "percent": 1, "limited": false, "resetsAt": 1_795_996_800_000u64 },
+            "monthly": { "percent": 38, "limited": false, "resetsAt": 1_797_493_654_000u64 }
+        }}});
+        let quotas = opencode_go_quotas(&reply);
+        let seen: Vec<(&str, f64)> = quotas.iter().map(|q| (q.label.as_str(), q.used)).collect();
+        assert_eq!(seen, [("5h", 0.0), ("week", 0.01), ("month", 0.38)]);
+        let resets: Vec<Option<Value>> = quotas.iter().map(|q| q.resets_at.clone()).collect();
+        assert_eq!(
+            resets,
+            [
+                Some(json!(1_795_527_276u64)),
+                Some(json!(1_795_996_800u64)),
+                Some(json!(1_797_493_654u64))
+            ]
+        );
+    }
+
+    #[test]
+    fn opencode_go_no_subscription_is_empty() {
+        let reply = json!({ "location": { "directory": "/home/me" }, "data": { "go": null } });
+        assert!(opencode_go_quotas(&reply).is_empty());
+    }
+
+    #[test]
+    fn opencode_go_zero_reset_is_none() {
+        let reply = json!({ "usage": { "rolling": { "percent": 5, "resetsAt": 0 } } });
+        let quotas = opencode_go_quotas(&reply);
+        assert_eq!(quotas[0].resets_at, None);
+    }
+
+    #[cfg(unix)]
+    fn fake_opencode_script(dir: &ProbeDir, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.0.join("opencode");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    fn fake_opencode(dir: &ProbeDir, payload: &Value) -> PathBuf {
+        fake_opencode_script(
+            dir,
+            &format!(
+                "if [ \"$1\" = \"--version\" ]; then echo 'opencode v2.4.1'; exit 0; fi\nprintf '%s' '{payload}'"
+            ),
+        )
+    }
+
+    #[test]
+    fn opencode_version_check_accepts_v2_and_rejects_v1_or_unrelated() {
+        for ok in ["opencode v2.4.1\n", "opencode 2.0.0", "v2.4.1", "2.4.1", "opencode v3.0.0-rc.1", "opencode v2.0-beta.1"] {
+            assert!(opencode_is_v2_or_newer(ok), "expected v2+ for {ok:?}");
+        }
+        for bad in ["1.4.2", "opencode v1.9.0", "0.15.0", "other-tool 2.4.1", "", "opencode", "2", "2.x"] {
+            assert!(!opencode_is_v2_or_newer(bad), "expected non-v2 for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn opencode_go_cli_reply_distinguishes_no_sub_from_unexpected_format() {
+        let with_go = json!({ "data": { "go": {
+            "rolling": { "percent": 10, "resetsAt": 1_795_527_276_960u64 }
+        }}});
+        assert_eq!(opencode_go_cli_reply(&with_go).unwrap().unwrap().len(), 1);
+
+        assert!(opencode_go_cli_reply(&json!({ "data": null })).unwrap().is_none());
+        assert!(opencode_go_cli_reply(&json!({ "data": { "go": null } })).unwrap().is_none());
+        assert!(
+            opencode_go_cli_reply(&json!({ "data": { "workspace": { "id": "org_1" }, "budgets": [] } }))
+                .unwrap()
+                .is_none()
+        );
+
+        for unexpected in [
+            json!({}),
+            json!({ "other": 1 }),
+            json!({ "data": {} }),
+            json!({ "data": { "go": "bad" } }),
+            json!({ "data": [] }),
+        ] {
+            assert!(
+                opencode_go_cli_reply(&unexpected).is_err(),
+                "expected Err for {unexpected}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_version_probe_skips_old_clis_but_reports_a_probe_that_did_not_finish() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let path = Path::new("/opt/custom/bin/opencode");
+        let output = |code: i32, stdout: &[u8]| CommandOutput {
+            stdout: stdout.to_vec(),
+            stderr: Vec::new(),
+            status: std::process::ExitStatus::from_raw(code << 8),
+        };
+
+        assert_eq!(opencode_version_probe(Ok(output(0, b"opencode v2.4.3\n")), path), Ok(true));
+        // An answer that is not a v2 version: skip quietly.
+        assert_eq!(opencode_version_probe(Ok(output(0, b"1.14.2\n")), path), Ok(false));
+        assert_eq!(opencode_version_probe(Ok(output(0, b"")), path), Ok(false));
+        assert_eq!(opencode_version_probe(Ok(output(1, b"2.4.3\n")), path), Ok(false));
+
+        // No answer at all: an error, not "not set up".
+        let timed_out = opencode_version_probe(
+            Err(RunError::TimedOut {
+                message: "/opt/custom/bin/opencode took longer than 5s".into(),
+                stderr: Vec::new(),
+            }),
+            path,
+        );
+        assert_eq!(timed_out, Err("opencode --version took longer than 5s".into()));
+        let failed = opencode_version_probe(
+            Err(RunError::Failed("could not run /opt/custom/bin/opencode: denied".into())),
+            path,
+        );
+        assert_eq!(failed, Err("could not run opencode: denied".into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_go_from_run_handles_unsupported_vs_real_errors_without_full_path() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let path = Path::new("/opt/custom/bin/opencode");
+        let output = |code: i32, stderr: &[u8]| CommandOutput {
+            stdout: Vec::new(),
+            stderr: stderr.to_vec(),
+            status: std::process::ExitStatus::from_raw(code << 8),
+        };
+
+        assert!(opencode_go_from_run(Ok(output(1, b"HTTP 404 Not Found\n")), path).unwrap().is_none());
+        assert!(opencode_go_from_run(Ok(output(1, b"ERROR\n  Unknown subcommand: api\n")), path)
+            .unwrap()
+            .is_none());
+
+        let server_err = opencode_go_from_run(
+            Ok(output(1, b"OpenCode Go usage is unavailable: HTTP 503\n")),
+            path,
+        )
+        .unwrap_err();
+        assert_eq!(server_err, "opencode: OpenCode Go usage is unavailable: HTTP 503");
+        assert!(!server_err.contains("/opt/custom/bin"), "{server_err}");
+
+        // A runtime error that names the binary does not show where it lives.
+        let named_err = opencode_go_from_run(
+            Ok(output(1, b"/opt/custom/bin/opencode: database is locked\n")),
+            path,
+        )
+        .unwrap_err();
+        assert_eq!(named_err, "opencode: opencode: database is locked");
+
+        let empty_err = opencode_go_from_run(Ok(output(2, b"")), path).unwrap_err();
+        assert!(empty_err.starts_with("opencode exited with "), "{empty_err}");
+        assert!(!empty_err.contains("/opt/custom/bin"), "{empty_err}");
+
+        let timeout_err = opencode_go_from_run(
+            Err(RunError::TimedOut {
+                message: "/opt/custom/bin/opencode took longer than 15s".into(),
+                stderr: Vec::new(),
+            }),
+            path,
+        )
+        .unwrap_err();
+        assert_eq!(timeout_err, "opencode took longer than 15s");
+
+        let spawn_err = opencode_go_from_run(
+            Err(RunError::Failed("could not run /opt/custom/bin/opencode: denied".into())),
+            path,
+        )
+        .unwrap_err();
+        assert_eq!(spawn_err, "could not run opencode: denied");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_go_cli_reads_v2_reply() {
+        let dir = ProbeDir::create().unwrap();
+        let script = fake_opencode(
+            &dir,
+            &json!({ "data": { "go": {
+                "rolling": { "percent": 12, "resetsAt": 1_795_527_276_960u64 },
+                "weekly": { "percent": 34, "resetsAt": 1_795_996_800_000u64 },
+                "monthly": { "percent": 56, "resetsAt": 1_797_493_654_000u64 }
+            }}}),
+        );
+        let quotas = opencode_go_cli(&script).unwrap().expect("data.go is a Go subscription");
+        let seen: Vec<(&str, f64)> = quotas.iter().map(|q| (q.label.as_str(), q.used)).collect();
+        assert_eq!(seen, [("5h", 0.12), ("week", 0.34), ("month", 0.56)]);
+        assert_eq!(quotas[1].resets_at, Some(json!(1_795_996_800u64)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_go_cli_without_go_subscription_is_none() {
+        let dir = ProbeDir::create().unwrap();
+        let script = fake_opencode(&dir, &json!({ "data": { "go": null } }));
+        assert!(opencode_go_cli(&script).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_go_cli_skips_v1_cli() {
+        let dir = ProbeDir::create().unwrap();
+        let script = fake_opencode_script(
+            &dir,
+            "if [ \"$1\" = \"--version\" ]; then echo '1.4.2'; exit 0; fi\necho 'unexpected call' >&2; exit 1",
+        );
+        assert!(opencode_go_cli(&script).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_go_cli_runs_in_probe_dir_with_autoupdate_disabled() {
+        let dir = ProbeDir::create().unwrap();
+        let script = fake_opencode_script(
+            &dir,
+            concat!(
+                "case \"$PWD\" in *copia-probe-*) ;; *) echo \"bad pwd: $PWD\" >&2; exit 1;; esac\n",
+                "if [ \"$OPENCODE_DISABLE_AUTOUPDATE\" != \"true\" ]; then echo 'autoupdate not disabled' >&2; exit 1; fi\n",
+                "if [ \"$1\" = \"--version\" ]; then echo 'opencode v2.4.1'; exit 0; fi\n",
+                "printf '{\"data\":{\"go\":null}}'",
+            ),
+        );
+        assert!(opencode_go_cli(&script).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_go_cli_reports_missing_data_as_error() {
+        let dir = ProbeDir::create().unwrap();
+        let script = fake_opencode(&dir, &json!({}));
+        assert_eq!(opencode_go_cli(&script).unwrap_err(), "unexpected opencode reply");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_opencode_skips_non_executable_validates_override_and_uses_fallbacks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = ProbeDir::create().unwrap();
+        let home = dir.0.join("home");
+        let bad = dir.0.join("bad");
+        let good = dir.0.join("good");
+        let fallback_dir = dir.0.join("fallback");
+        for folder in [&home, &bad, &good, &fallback_dir, &home.join("bin")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+
+        let non_exec = bad.join("opencode");
+        std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let exec = good.join("opencode");
+        std::fs::write(&exec, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path_env = std::env::join_paths([&bad, &good]).unwrap();
+        assert_eq!(
+            find_opencode_in(None, Some(path_env.as_os_str()), Some(&home), &[]).unwrap(),
+            Some(std::fs::canonicalize(&exec).unwrap())
+        );
+
+        let fallback = fallback_dir.join("opencode");
+        std::fs::write(&fallback, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bad_path = std::env::join_paths([&bad]).unwrap();
+        assert_eq!(
+            find_opencode_in(None, Some(bad_path.as_os_str()), Some(&home), std::slice::from_ref(&fallback))
+                .unwrap(),
+            Some(std::fs::canonicalize(&fallback).unwrap())
+        );
+
+        assert_eq!(
+            find_opencode_in(None, Some(path_env.as_os_str()), Some(&home), &[fallback]).unwrap(),
+            Some(std::fs::canonicalize(&exec).unwrap())
+        );
+        assert_eq!(find_opencode_in(None, None, Some(&home), &[]).unwrap(), None);
+
+        // OPENCODE_CLI_PATH override validation & ~ expansion.
+        let missing = find_opencode_in(
+            Some(std::ffi::OsStr::new("~/bin/missing-opencode")),
+            Some(path_env.as_os_str()),
+            Some(&home),
+            &[],
+        );
+        assert_eq!(missing.unwrap_err(), "OPENCODE_CLI_PATH does not point to opencode");
+
+        let non_exec_override =
+            find_opencode_in(Some(non_exec.as_os_str()), None, Some(&home), &[]);
+        assert_eq!(non_exec_override.unwrap_err(), "OPENCODE_CLI_PATH does not point to opencode");
+
+        let home_opencode = home.join("bin/opencode");
+        std::fs::write(&home_opencode, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&home_opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            find_opencode_in(Some(std::ffi::OsStr::new("~/bin/opencode")), None, Some(&home), &[])
+                .unwrap(),
+            Some(std::fs::canonicalize(&home_opencode).unwrap())
+        );
+
+        // Multi-name PATH matching (e.g. opencode.exe before opencode.cmd on Windows).
+        let npm_dir = dir.0.join("npm");
+        std::fs::create_dir_all(&npm_dir).unwrap();
+        let cmd_shim = npm_dir.join("opencode.cmd");
+        std::fs::write(&cmd_shim, "@echo off\n").unwrap();
+        std::fs::set_permissions(&cmd_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let npm_path = std::env::join_paths([&npm_dir]).unwrap();
+        assert_eq!(
+            find_cli_in(
+                "OPENCODE_CLI_PATH",
+                "opencode",
+                None,
+                &["opencode.exe", "opencode.cmd"],
+                Some(npm_path.as_os_str()),
+                Some(&home),
+                &[],
+            )
+            .unwrap(),
+            Some(std::fs::canonicalize(&cmd_shim).unwrap())
+        );
     }
 }
 
@@ -2108,5 +2738,28 @@ mod antigravity_tests {
         let expanded =
             find_agy_in(Some(std::ffi::OsStr::new("~/bin/agy")), None, Some(&home), &[]).unwrap();
         assert_eq!(expanded, Some(std::fs::canonicalize(&home_agy).unwrap()));
+    }
+}
+
+#[cfg(test)]
+mod http_error_tests {
+    use super::*;
+
+    #[test]
+    fn rate_limit_reply_is_a_short_message() {
+        let body = r#"{ "error": { "type": "rate_limit_error", "message": "Rate limited. Please try again later." } }"#;
+        assert_eq!(http_error(429, body), "rate limited — try again in a few minutes");
+        assert_eq!(http_error(429, ""), "rate limited — try again in a few minutes");
+    }
+
+    #[test]
+    fn other_errors_keep_their_code_and_detail() {
+        assert_eq!(http_error(500, "  boom\n happened "), "HTTP 500: boom happened");
+        assert_eq!(http_error(502, "<html>bad gateway</html>"), "HTTP 502");
+        assert_eq!(http_error(404, ""), "HTTP 404");
+        // `stale` and the OpenCode Go mapping match on these prefixes.
+        assert!(http_error(401, r#"{"error":"expired"}"#).starts_with("HTTP 401"));
+        assert!(http_error(403, "no").starts_with("HTTP 403"));
+        assert_eq!(stale(http_error(401, "x"), "claude"), "sign-in expired — run `claude` once to renew it");
     }
 }

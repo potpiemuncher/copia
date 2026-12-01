@@ -65,6 +65,17 @@ function quotaBar(provider, q, i, snap, settle) {
 
   const track = el("div", "track");
   track.append(fill);
+
+  // A ruler over the fill: day marks on a week, week marks on a month.
+  const marks = el("div", "ticks");
+  marks.setAttribute("aria-hidden", "true");
+  for (const at of tickFractions(q.label)) {
+    const tick = el("div", "tick");
+    tick.style.bottom = `${(at * 100).toFixed(4)}%`;
+    marks.append(tick);
+  }
+  if (marks.childElementCount) track.append(marks);
+
   box.append(el("div", "pct", pct + "%"), track, el("div", "label", q.label), el("div", "reset", reset));
   return box;
 }
