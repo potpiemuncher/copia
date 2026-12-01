@@ -1721,18 +1721,29 @@ fn send(request: Request) -> Result<Value, String> {
     let code = response.status().as_u16();
     if code >= 400 {
         let text = response.body_mut().read_to_string().unwrap_or_default();
-        let detail: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let detail: String = detail.chars().take(100).collect();
-        return if detail.is_empty() || detail.starts_with('<') {
-            Err(format!("HTTP {code}"))
-        } else {
-            Err(format!("HTTP {code}: {detail}"))
-        };
+        return Err(http_error(code, &text));
     }
     response
         .body_mut()
         .read_json()
         .map_err(|e| format!("unreadable reply: {e}"))
+}
+
+/// What to show for a 4xx / 5xx reply. Callers match on the "HTTP 401" and
+/// "HTTP 403" prefixes, so those keep their shape.
+fn http_error(code: u16, body: &str) -> String {
+    // The vendor is asking us to slow down; its reply body adds nothing a
+    // person can act on, and the next timed refresh will try again.
+    if code == 429 {
+        return "rate limited — try again in a few minutes".into();
+    }
+    let detail: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let detail: String = detail.chars().take(100).collect();
+    if detail.is_empty() || detail.starts_with('<') {
+        format!("HTTP {code}")
+    } else {
+        format!("HTTP {code}: {detail}")
+    }
 }
 
 /// A 401 almost always means the CLI's token aged out; say how to fix it.
@@ -2727,5 +2738,28 @@ mod antigravity_tests {
         let expanded =
             find_agy_in(Some(std::ffi::OsStr::new("~/bin/agy")), None, Some(&home), &[]).unwrap();
         assert_eq!(expanded, Some(std::fs::canonicalize(&home_agy).unwrap()));
+    }
+}
+
+#[cfg(test)]
+mod http_error_tests {
+    use super::*;
+
+    #[test]
+    fn rate_limit_reply_is_a_short_message() {
+        let body = r#"{ "error": { "type": "rate_limit_error", "message": "Rate limited. Please try again later." } }"#;
+        assert_eq!(http_error(429, body), "rate limited — try again in a few minutes");
+        assert_eq!(http_error(429, ""), "rate limited — try again in a few minutes");
+    }
+
+    #[test]
+    fn other_errors_keep_their_code_and_detail() {
+        assert_eq!(http_error(500, "  boom\n happened "), "HTTP 500: boom happened");
+        assert_eq!(http_error(502, "<html>bad gateway</html>"), "HTTP 502");
+        assert_eq!(http_error(404, ""), "HTTP 404");
+        // `stale` and the OpenCode Go mapping match on these prefixes.
+        assert!(http_error(401, r#"{"error":"expired"}"#).starts_with("HTTP 401"));
+        assert!(http_error(403, "no").starts_with("HTTP 403"));
+        assert_eq!(stale(http_error(401, "x"), "claude"), "sign-in expired — run `claude` once to renew it");
     }
 }
