@@ -76,7 +76,6 @@ fn refresh(shared: State<Shared>) {
 
 /// A refresh the person asked for (button, shortcut, menu), not the timer.
 fn request_refresh(shared: &Shared) {
-    providers::ask_keychain_again();
     let _ = shared.refresh.lock().unwrap().send(());
 }
 
@@ -560,8 +559,14 @@ fn spawn_worker(app: AppHandle, wake: mpsc::Receiver<()>, demo: bool) {
         let _ = app.emit("snapshot", ());
 
         let minutes = config.refresh_minutes.unwrap_or(5).clamp(1, 240);
-        let _ = wake.recv_timeout(Duration::from_secs(minutes * 60));
-        while wake.try_recv().is_ok() {}
+        // Only a refresh the person asked for wakes this early. Forget
+        // refused Keychain items and failed Claude renewals here, just before
+        // the fetch it asked for, so a fetch still running when they pressed
+        // it cannot record one again behind its back.
+        if wake.recv_timeout(Duration::from_secs(minutes * 60)).is_ok() {
+            while wake.try_recv().is_ok() {}
+            providers::ask_keychain_again();
+        }
     });
 }
 

@@ -421,26 +421,32 @@ fn expand_home(dir: &str, home: &std::path::Path) -> PathBuf {
     }
 }
 
+/// Where a Claude sign-in was read from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ClaudeSource {
+    /// The `n`-th of `login.services`.
+    Keychain(usize),
+    File,
+    Nowhere,
+}
+
 /// The stored sign-in for `login`, from the Keychain or else its file, and
-/// which of `login.services` held it (0 when it came from the file).
-/// Ok(None) = no sign-in there.
-fn claude_creds(login: &ClaudeLogin) -> (ClaudeCreds, usize) {
-    let file = || read_json(login.file.clone());
+/// where it came from. Ok(None) = no sign-in there.
+fn claude_creds(login: &ClaudeLogin) -> (ClaudeCreds, ClaudeSource) {
     let mut refused = None;
     for (at, service) in login.services.iter().enumerate() {
         match claude_keychain(service) {
-            Ok(Some(creds)) => return (Ok(Some(creds)), at),
+            Ok(Some(creds)) => return (Ok(Some(creds)), ClaudeSource::Keychain(at)),
             Ok(None) => {}
             Err(why) => refused = Some(why),
         }
     }
-    let creds = match (file(), refused) {
-        (Some(creds), _) => Ok(Some(creds)),
+    match (read_json(login.file.clone()), refused) {
+        (Some(creds), _) => (Ok(Some(creds)), ClaudeSource::File),
         // Keychain refused and no file: say so rather than hide the bar.
-        (None, Some(why)) => Err(why),
-        (None, None) => Ok(None),
-    };
-    (creds, 0)
+        (None, Some(why)) => (Err(why), ClaudeSource::Nowhere),
+        (None, None) => (Ok(None), ClaudeSource::Nowhere),
+    }
 }
 
 /// Whether a stored sign-in's access token has run out (or is about to).
@@ -456,35 +462,99 @@ fn claude_expires_ms(creds: &Value) -> Option<u64> {
     creds.pointer("/claudeAiOauth/expiresAt").and_then(Value::as_u64)
 }
 
-const CLAUDE_RENEW_TIMEOUT: Duration = Duration::from_secs(20);
+/// Long enough that `claude` is not stopped while it saves a renewed token
+/// on a slow network: being killed between the server rotating the refresh
+/// token and Claude Code saving the new one would sign the person out.
+const CLAUDE_RENEW_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Ask Claude Code to renew the sign-in stored for `login` (the `at`-th of
-/// its Keychain items). `claude -p /usage` is answered by Claude Code itself,
-/// without a model call, and renews a lapsed access token with the stored
-/// refresh token and saves it first, as any run that talks to Anthropic does.
-/// (`claude auth status` only reads what is stored and renews nothing.) So
-/// Copia still never writes or refreshes credentials itself. False when
-/// `claude` could not be run.
-fn claude_renew(login: &ClaudeLogin, at: usize) -> bool {
+/// Copia's environment variables `claude` keeps. Anything else is dropped so
+/// an `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, Bedrock/Vertex switch
+/// or outer Claude Code session in Copia's environment cannot make `claude`
+/// use another credential and leave the stored sign-in alone.
+const CLAUDE_RENEW_ENV: &[&str] = &[
+    "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+    "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "USERPROFILE", "USERNAME", "HOMEDRIVE", "HOMEPATH",
+    "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "TEMP", "TMP", "PATHEXT", "COMSPEC",
+];
+
+/// Ask Claude Code to renew the sign-in stored for `login` at `source`.
+/// `claude -p /usage` is answered by Claude Code itself, without a model
+/// call, and renews a lapsed access token with the stored refresh token and
+/// saves it first, as any run that talks to Anthropic does. (`claude auth
+/// status` only reads what is stored and renews nothing.) So Copia still
+/// never writes or refreshes credentials itself. The caller reads the sign-in
+/// again afterwards whatever happened, since `claude` may have saved a new
+/// token and then failed or been stopped.
+///
+/// It runs without the person's settings, hooks, plugins or MCP servers
+/// (`--setting-sources ""`, `--strict-mcp-config`), saves no session, and
+/// runs in one fixed folder of Copia's own, so nothing piles up in Claude
+/// Code's project list.
+fn claude_renew(login: &ClaudeLogin, source: ClaudeSource) {
     use std::io::IsTerminal;
-    let Ok(Some(claude)) = find_claude() else {
-        return false;
+    let at = match source {
+        ClaudeSource::Keychain(at) => at,
+        // On macOS Claude Code keeps the sign-in in the Keychain, so renewing
+        // would not touch the file Copia read (it reads one only when the
+        // Keychain refused it or has nothing).
+        ClaudeSource::File if cfg!(target_os = "macos") => return,
+        ClaudeSource::File => 0,
+        ClaudeSource::Nowhere => return,
     };
-    let mut env = vec![("DISABLE_AUTOUPDATER", OsString::from("1"))];
-    match login.config_dirs.get(at).cloned().flatten() {
-        Some(dir) => env.push(("CLAUDE_CONFIG_DIR", dir.into())),
-        // Copia was started with CLAUDE_CONFIG_DIR, which `claude` would
-        // inherit and renew the wrong sign-in.
-        None if std::env::var_os("CLAUDE_CONFIG_DIR").is_some() => return false,
-        None => {}
+    let config_dir = login.config_dirs.get(at).cloned().flatten();
+    // A relative folder would mean something else from our own folder.
+    if config_dir.as_deref().is_some_and(|d| Path::new(d).is_relative()) {
+        return;
     }
-    // A Finder-started app has a bare PATH; an npm-installed `claude` is a
-    // `#!/usr/bin/env node` script that needs `node` from these folders.
+    let Ok(Some(claude)) = find_claude() else {
+        return;
+    };
+    let Some(folder) = claude_renew_dir() else {
+        return;
+    };
+
+    let mut env: Vec<(&str, OsString)> =
+        CLAUDE_RENEW_ENV.iter().filter_map(|k| std::env::var_os(k).map(|v| (*k, v))).collect();
+    env.push(("DISABLE_AUTOUPDATER", OsString::from("1")));
+    // Only for an extra folder; the default sign-in runs without it.
+    if let Some(dir) = config_dir {
+        env.push(("CLAUDE_CONFIG_DIR", dir.into()));
+    }
+    env.push(("PATH", claude_renew_path()));
+
+    let command = [
+        claude.to_string_lossy().into_owned(),
+        "-p".into(),
+        "/usage".into(),
+        "--setting-sources".into(),
+        "".into(),
+        "--strict-mcp-config".into(),
+        "--no-session-persistence".into(),
+    ];
+    let own_group = !std::io::stdin().is_terminal();
+    let _ = run_limited_full(&command, CLAUDE_RENEW_TIMEOUT, own_group, true, &env, Some(&folder), false, None);
+}
+
+/// Copia's `PATH` plus the folders a Finder-started app (bare `PATH`) would
+/// miss: an npm-installed `claude` is a `#!/usr/bin/env node` script, so the
+/// folder it was installed into, which holds `node`, has to be on it.
+fn claude_renew_path() -> OsString {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    // `$CLAUDE_CLI_PATH` as written, before symlinks are resolved: an nvm or
+    // volta `bin` folder holding both `claude` and `node`.
+    if let Some(raw) = std::env::var_os("CLAUDE_CLI_PATH").filter(|p| !p.is_empty()) {
+        if let Some(parent) = Path::new(&raw).parent().filter(|p| !p.as_os_str().is_empty()) {
+            paths.push(parent.to_path_buf());
+        }
+    }
+    if let Some(existing) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
     #[cfg(unix)]
     {
-        let mut paths: Vec<PathBuf> = std::env::var_os("PATH")
-            .map(|p| std::env::split_paths(&p).collect())
-            .unwrap_or_default();
         let home = dirs::home_dir();
         for extra in [
             Some(PathBuf::from("/opt/homebrew/bin")),
@@ -498,25 +568,71 @@ fn claude_renew(login: &ClaudeLogin, at: usize) -> bool {
                 paths.push(extra);
             }
         }
-        if let Ok(path) = std::env::join_paths(paths) {
-            env.push(("PATH", path));
-        }
     }
-    // An empty folder of its own, so no project's `.claude/` settings or
-    // hooks from Copia's working folder are loaded.
-    let Ok(probe) = ProbeDir::create() else {
-        return false;
-    };
-    let command = [claude.to_string_lossy().into_owned(), "-p".into(), "/usage".into()];
-    let own_group = !std::io::stdin().is_terminal();
-    run_limited_with(&command, CLAUDE_RENEW_TIMEOUT, own_group, &env, Some(&probe.0), false, None).is_ok()
+    std::env::join_paths(paths).unwrap_or_default()
 }
 
-/// Renewals already tried, as (Keychain service or file, the `expiresAt` that
-/// was stale), so a sign-in Claude Code cannot renew (refresh token revoked,
-/// `claude` missing) is not retried on every timed refresh. Pressing Refresh
-/// clears it, as does Claude Code saving a new token.
-static CLAUDE_RENEW_TRIED: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+/// The folder `claude` runs in for a renewal: always the same one, private to
+/// this user, in Copia's cache folder.
+fn claude_renew_dir() -> Option<PathBuf> {
+    let dir = dirs::cache_dir()?.join("copia").join("claude-renew");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).ok()?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+/// A renewal that did not bring a sign-in back to life: where it is stored,
+/// the stale `expiresAt` it was tried for, when, and how many times.
+#[derive(Debug, Clone, PartialEq)]
+struct RenewTry {
+    key: String,
+    stale: u64,
+    at: u64,
+    tries: u32,
+}
+
+/// Failed renewals, one per place a sign-in is stored, so a sign-in Claude
+/// Code cannot renew (refresh token revoked, offline, `claude` missing) is
+/// retried with a growing wait (5, 10, 20, 40, then every 60 minutes) rather
+/// than on every timed refresh. A refresh the person asks for clears it. It
+/// lives as long as this Copia process.
+static CLAUDE_RENEW_TRIED: std::sync::Mutex<Vec<RenewTry>> = std::sync::Mutex::new(Vec::new());
+
+/// How long to wait after `tries` failed renewals of the same stale token.
+fn claude_renew_wait(tries: u32) -> u64 {
+    (300u64 << tries.saturating_sub(1).min(4)).min(3600)
+}
+
+/// Whether to try renewing now; if so, note that it is being tried.
+fn claude_renew_due(key: &str, stale: u64, now: u64) -> bool {
+    let mut tried = CLAUDE_RENEW_TRIED.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = tried.iter().position(|t| t.key == key);
+    let tries = match previous.map(|i| &tried[i]) {
+        Some(t) if t.stale == stale => {
+            if now < t.at + claude_renew_wait(t.tries) {
+                return false;
+            }
+            t.tries + 1
+        }
+        _ => 1,
+    };
+    let entry = RenewTry { key: key.to_string(), stale, at: now, tries };
+    match previous {
+        Some(i) => tried[i] = entry,
+        None => tried.push(entry),
+    }
+    true
+}
+
+/// A renewal worked: forget its failures.
+fn claude_renew_worked(key: &str) {
+    CLAUDE_RENEW_TRIED.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| t.key != key);
+}
 
 /// Find the `claude` CLI: `$CLAUDE_CLI_PATH`, then `PATH`, then where its
 /// installers put it (a GUI app on macOS starts with a minimal `PATH`).
@@ -564,8 +680,8 @@ fn claude_account(creds: &Value) -> Option<(String, String)> {
 }
 
 /// Fetch every Claude sign-in in `logins`: read each one's credentials (one
-/// at a time, so Keychain prompts come one after another), drop sign-ins of
-/// an account already listed and extra folders with nothing signed in, then
+/// at a time, so Keychain prompts come one after another), show each account
+/// once and drop extra folders with nothing signed in (`claude_ready`), then
 /// ask for usage for the rest in parallel.
 fn claude_all(logins: Vec<ClaudeLogin>) -> Vec<(String, String, Fetched)> {
     let ready = claude_ready(logins);
@@ -584,59 +700,81 @@ type ClaudeCreds = Result<Option<Value>, String>;
 
 /// (id, name, renew command, credentials) for each sign-in worth showing.
 /// An account signed in from more than one folder is shown once, from a
-/// folder whose token is still good if there is one. A shown sign-in whose
-/// token has run out is renewed through Claude Code first (once per stale
-/// token); one that is still dead after that is reported as expired.
+/// folder whose token is still good if there is one. When every copy has
+/// run out, each is renewed through Claude Code in turn until one comes back
+/// (see `claude_renew_due` for how often); if none does, the first is
+/// reported as expired.
 fn claude_ready(logins: Vec<ClaudeLogin>) -> Vec<(String, String, String, ClaudeCreds)> {
-    claude_ready_with(logins, now_secs, claude_renew)
+    claude_ready_with(logins, now_secs(), claude_renew)
 }
 
 fn claude_ready_with(
     logins: Vec<ClaudeLogin>,
-    now: impl Fn() -> u64,
-    renew: impl Fn(&ClaudeLogin, usize) -> bool,
+    now: u64,
+    renew: impl Fn(&ClaudeLogin, ClaudeSource),
 ) -> Vec<(String, String, String, ClaudeCreds)> {
-    let expired = |creds: &ClaudeCreds| matches!(creds, Ok(Some(c)) if claude_expired(c, now()));
+    let expired = |creds: &ClaudeCreds| matches!(creds, Ok(Some(c)) if claude_expired(c, now));
     let account = |creds: &ClaudeCreds| creds.as_ref().ok().and_then(|c| c.as_ref()).and_then(claude_account);
 
-    let read: Vec<(ClaudeLogin, ClaudeCreds, usize)> = logins
+    let mut read: Vec<(ClaudeLogin, ClaudeCreds, ClaudeSource)> = logins
         .into_iter()
         .map(|login| {
-            let (creds, at) = claude_creds(&login);
-            (login, creds, at)
+            let (creds, source) = claude_creds(&login);
+            (login, creds, source)
         })
         .collect();
 
-    let mut ready = Vec::new();
-    for (i, (login, creds, at)) in read.iter().enumerate() {
+    // Group the sign-ins worth showing by account, in order.
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut accounts: Vec<(String, String)> = Vec::new();
+    for (i, (login, creds, _)) in read.iter().enumerate() {
         if login.id != "claude" && matches!(creds, Ok(None)) {
             continue;
         }
-        if let Some(acct) = account(creds) {
-            let same = |j: &usize| account(&read[*j].1).as_ref() == Some(&acct);
-            // Show this account from its first live folder, or else from its
-            // first folder at all.
-            let first_live = (0..read.len()).filter(same).find(|j| !expired(&read[*j].1));
-            let first = (0..read.len()).find(same);
-            if first_live.or(first) != Some(i) {
-                continue;
+        match account(creds) {
+            Some(acct) => match accounts.iter().position(|a| *a == acct) {
+                Some(g) => groups[g].push(i),
+                None => {
+                    accounts.push(acct);
+                    groups.push(vec![i]);
+                }
+            },
+            // Unknown account: a group of its own.
+            None => {
+                accounts.push((format!("#{i}"), String::new()));
+                groups.push(vec![i]);
             }
         }
-        let mut creds = creds.clone();
-        if expired(&creds) {
-            let key = login.services.get(*at).cloned().unwrap_or_else(|| login.file.display().to_string());
-            let stale = creds.as_ref().ok().and_then(Option::as_ref).and_then(claude_expires_ms).unwrap_or(0);
-            let tried = CLAUDE_RENEW_TRIED.lock().unwrap_or_else(|e| e.into_inner()).contains(&(key.clone(), stale));
-            if !tried {
-                CLAUDE_RENEW_TRIED.lock().unwrap_or_else(|e| e.into_inner()).push((key, stale));
-                if renew(login, *at) {
-                    creds = claude_creds(login).0;
+    }
+
+    let mut ready = Vec::new();
+    for group in groups {
+        let mut shown = group.iter().copied().find(|&i| !expired(&read[i].1));
+        if shown.is_none() {
+            for &i in &group {
+                let (login, creds, source) = &read[i];
+                let key = match source {
+                    ClaudeSource::Keychain(at) => login.services[*at].clone(),
+                    _ => login.file.display().to_string(),
+                };
+                let stale = creds.as_ref().ok().and_then(Option::as_ref).and_then(claude_expires_ms).unwrap_or(0);
+                if !claude_renew_due(&key, stale, now) {
+                    continue;
+                }
+                renew(login, *source);
+                let (creds, source) = claude_creds(login);
+                read[i].1 = creds;
+                read[i].2 = source;
+                if !expired(&read[i].1) {
+                    claude_renew_worked(&key);
+                    shown = Some(i);
+                    break;
                 }
             }
         }
-        if expired(&creds) {
-            creds = Err(stale("HTTP 401".into(), &login.cli));
-        }
+        let i = shown.unwrap_or(group[0]);
+        let (login, creds, _) = &read[i];
+        let creds = if expired(creds) { Err(stale("HTTP 401".into(), &login.cli)) } else { creds.clone() };
         ready.push((login.id.clone(), login.name.clone(), login.cli.clone(), creds));
     }
     ready
@@ -1626,6 +1764,22 @@ fn run_limited_with(
     capture_stderr: bool,
     stop_on_stderr: Option<fn(&str) -> bool>,
 ) -> Result<CommandOutput, RunError> {
+    run_limited_full(command, timeout, own_group, false, env, current_dir, capture_stderr, stop_on_stderr)
+}
+
+/// `run_limited_with`, and with `clear_env` the command gets only `env`
+/// instead of Copia's environment plus `env`.
+#[allow(clippy::too_many_arguments)]
+fn run_limited_full(
+    command: &[String],
+    timeout: Duration,
+    own_group: bool,
+    clear_env: bool,
+    env: &[(&str, OsString)],
+    current_dir: Option<&Path>,
+    capture_stderr: bool,
+    stop_on_stderr: Option<fn(&str) -> bool>,
+) -> Result<CommandOutput, RunError> {
     use std::io::Read;
     use std::process::Stdio;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1642,6 +1796,9 @@ fn run_limited_with(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(if capture_stderr { Stdio::piped() } else { Stdio::null() });
+    if clear_env {
+        builder.env_clear();
+    }
     for (key, value) in env {
         builder.env(key, value);
     }
@@ -2558,13 +2715,13 @@ mod claude_tests {
                 cli: "claude".into(),
             }
         };
-        let no_renew = |_: &ClaudeLogin, _: usize| -> bool { panic!("tried to run claude") };
+        let no_renew = |_: &ClaudeLogin, _: ClaudeSource| panic!("tried to run claude");
         let ready = claude_ready_with(vec![
             login("claude", Some("work")),
             login("claude:work", Some("work")),
             login("claude:personal", Some("personal")),
             login("claude:empty", None),
-        ], now_secs, no_renew);
+        ], now_secs(), no_renew);
         let ids: Vec<&str> = ready.iter().map(|(id, ..)| id.as_str()).collect();
         assert_eq!(ids, ["claude", "claude:personal"]);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -2580,103 +2737,212 @@ mod claude_tests {
             config_dirs: vec![None],
             file: dir.join(".credentials.json"),
             cli: "claude".into(),
-        }], now_secs, |_, _| panic!("tried to run claude"));
+        }], now_secs(), |_, _| panic!("tried to run claude"));
         assert_eq!(ready.len(), 1);
         let (.., cli, creds) = ready.into_iter().next().unwrap();
         assert!(matches!(claude(creds, &cli), Ok(None)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A sign-in stored only in a file, in a scratch folder.
+    fn file_login(dir: &Path, id: &str, account: &str, expires_ms: u64) -> ClaudeLogin {
+        let file = dir.join(format!("{}.json", id.replace(':', "_")));
+        write_creds(&file, account, expires_ms);
+        ClaudeLogin {
+            id: id.into(),
+            name: id.into(),
+            // No such Keychain item, so the file is read.
+            services: vec![format!("copia-test-missing-{}", std::process::id())],
+            config_dirs: vec![Some(format!("/x/.claude-{id}"))],
+            file,
+            cli: format!("claude-{id}"),
+        }
+    }
+
+    fn write_creds(file: &Path, account: &str, expires_ms: u64) {
+        let creds = json!({ "claudeAiOauth": {
+            "accessToken": "t", "accountUuid": account, "expiresAt": expires_ms
+        }});
+        std::fs::write(file, creds.to_string()).unwrap();
+    }
+
+    fn expires(ready: &[(String, String, String, ClaudeCreds)]) -> Vec<(String, Result<u64, String>)> {
+        ready
+            .iter()
+            .map(|(id, _, _, creds)| {
+                let creds = creds.clone().map(|c| c.unwrap()["claudeAiOauth"]["expiresAt"].as_u64().unwrap());
+                (id.clone(), creds)
+            })
+            .collect()
+    }
+
+    const NOW: u64 = 1_000_000;
+    const LIVE: u64 = 2_000_000_000;
+
     #[test]
     fn expired_sign_in_is_renewed_through_claude_or_reported() {
         let dir = scratch("expired");
-        let file = dir.join(".credentials.json");
-        let write = |expires_ms: u64| {
-            let creds = json!({ "claudeAiOauth": {
-                "accessToken": "t", "accountUuid": "a", "expiresAt": expires_ms
-            }});
-            std::fs::write(&file, creds.to_string()).unwrap();
-        };
-        let login = || ClaudeLogin {
-            id: "claude:work".into(),
-            name: "Claude (work)".into(),
-            services: vec![format!("copia-test-missing-expired-{}", std::process::id())],
-            config_dirs: vec![Some("/x/.claude-work".into())],
-            file: file.clone(),
-            cli: "CLAUDE_CONFIG_DIR=~/.claude-work claude".into(),
-        };
-        let now = || 1_000_000;
-        let token = |ready: Vec<(String, String, String, ClaudeCreds)>| {
-            let (.., creds) = ready.into_iter().next().unwrap();
-            creds.map(|c| c.unwrap()["claudeAiOauth"]["expiresAt"].as_u64().unwrap())
-        };
-        let expired_msg = || Err("sign-in expired — run `CLAUDE_CONFIG_DIR=~/.claude-work claude` once to renew it".into());
+        let login = || file_login(&dir, "work", "a", 500_000_000);
+        // Every test that may renew uses its own file, so the shared retry
+        // memory (keyed by where the sign-in is stored) never mixes them up.
+        let file = login().file;
 
         // Still valid: Claude Code is left alone.
-        write(2_000_000_000);
-        let ready = claude_ready_with(vec![login()], now, |_, _| panic!("renewed a live token"));
-        assert_eq!(token(ready), Ok(2_000_000_000));
+        write_creds(&file, "a", LIVE);
+        let ready = claude_ready_with(vec![file_login_keep(&dir, "work")], NOW, |_, _| panic!("renewed a live token"));
+        assert_eq!(expires(&ready), [("work".to_string(), Ok(LIVE))]);
 
-        // Run out: Claude Code renews it (for the right folder) and the new
-        // token is read back.
-        write(500_000_000);
-        let asked = std::cell::Cell::new(None);
-        let ready = claude_ready_with(vec![login()], now, |l, at| {
-            asked.set(l.config_dirs[at].clone());
-            write(1_100_000_000);
-            true
+        // Run out: Claude Code renews it and the new token is read back.
+        write_creds(&file, "a", 500_000_000);
+        let ready = claude_ready_with(vec![file_login_keep(&dir, "work")], NOW, |l, source| {
+            assert_eq!(source, ClaudeSource::File);
+            write_creds(&l.file, "a", 1_100_000_000);
         });
-        assert_eq!(asked.take().as_deref(), Some("/x/.claude-work"));
-        assert_eq!(token(ready), Ok(1_100_000_000));
+        assert_eq!(expires(&ready), [("work".to_string(), Ok(1_100_000_000))]);
 
-        // Renewal fails: say so instead of asking the endpoint, and don't run
-        // `claude` again for the same stale token on the next timed refresh.
-        write(400_000_000);
-        let ready = claude_ready_with(vec![login()], now, |_, _| false);
-        assert_eq!(token(ready), expired_msg());
-        let ready = claude_ready_with(vec![login()], now, |_, _| panic!("retried the same stale token"));
-        assert_eq!(token(ready), expired_msg());
+        // Renewal fails: say so instead of asking the endpoint.
+        write_creds(&file, "a", 400_000_000);
+        let ran = std::cell::Cell::new(0);
+        let count = |_: &ClaudeLogin, _: ClaudeSource| ran.set(ran.get() + 1);
+        let ready = claude_ready_with(vec![file_login_keep(&dir, "work")], NOW, count);
+        assert_eq!(
+            expires(&ready),
+            [("work".to_string(), Err("sign-in expired — run `claude-work` once to renew it".to_string()))]
+        );
+        // Not again on the next timed refresh, but again 5 minutes later,
+        // then 10 minutes after that.
+        claude_ready_with(vec![file_login_keep(&dir, "work")], NOW + 60, count);
+        claude_ready_with(vec![file_login_keep(&dir, "work")], NOW + 300, count);
+        claude_ready_with(vec![file_login_keep(&dir, "work")], NOW + 300 + 599, count);
+        claude_ready_with(vec![file_login_keep(&dir, "work")], NOW + 300 + 600, count);
+        assert_eq!(ran.get(), 3);
 
-        // A different stale token (Claude Code ran and lapsed again) is tried.
-        write(450_000_000);
-        let ran = std::cell::Cell::new(false);
-        claude_ready_with(vec![login()], now, |_, _| {
-            ran.set(true);
-            false
-        });
-        assert!(ran.get());
+        // A different stale token (Claude Code ran and lapsed again) is
+        // tried straight away.
+        write_creds(&file, "a", 450_000_000);
+        claude_ready_with(vec![file_login_keep(&dir, "work")], NOW + 900, count);
+        assert_eq!(ran.get(), 4);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `file_login` without rewriting the file.
+    fn file_login_keep(dir: &Path, id: &str) -> ClaudeLogin {
+        let file = dir.join(format!("{}.json", id.replace(':', "_")));
+        let saved = std::fs::read(&file).unwrap();
+        let login = file_login(dir, id, "x", 0);
+        std::fs::write(&file, saved).unwrap();
+        login
     }
 
     #[test]
     fn same_account_is_shown_from_its_live_folder() {
         let dir = scratch("dedup-live");
-        let login = |id: &str, expires_ms: u64| {
-            let file = dir.join(format!("{}.json", id.replace(':', "_")));
-            let creds = json!({ "claudeAiOauth": {
-                "accessToken": id, "accountUuid": "same", "expiresAt": expires_ms
-            }});
-            std::fs::write(&file, creds.to_string()).unwrap();
-            ClaudeLogin {
-                id: id.into(),
-                name: id.into(),
-                services: vec![format!("copia-test-missing-live-{}", std::process::id())],
-                config_dirs: vec![None],
-                file,
-                cli: "claude".into(),
-            }
-        };
         // The default folder's copy lapsed; the work folder's is in use. The
         // work one is shown and the lapsed copy is not renewed.
         let ready = claude_ready_with(
-            vec![login("claude", 500_000_000), login("claude:work", 2_000_000_000)],
-            || 1_000_000,
+            vec![file_login(&dir, "claude", "same", 500_000_000), file_login(&dir, "claude:work", "same", LIVE)],
+            NOW,
             |_, _| panic!("renewed a copy that is not shown"),
         );
-        let ids: Vec<&str> = ready.iter().map(|(id, ..)| id.as_str()).collect();
-        assert_eq!(ids, ["claude:work"]);
-        assert!(ready[0].3.is_ok());
+        assert_eq!(expires(&ready), [("claude:work".to_string(), Ok(LIVE))]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn every_stale_copy_of_an_account_is_tried_until_one_renews() {
+        let dir = scratch("dedup-stale");
+        let tried = std::cell::RefCell::new(Vec::new());
+        let ready = claude_ready_with(
+            vec![
+                file_login(&dir, "claude", "same", 500_000_000),
+                file_login(&dir, "claude:work", "same", 500_000_000),
+            ],
+            NOW,
+            |l, _| {
+                tried.borrow_mut().push(l.id.clone());
+                // Only the work folder's refresh token still works.
+                if l.id == "claude:work" {
+                    write_creds(&l.file, "same", LIVE);
+                }
+            },
+        );
+        assert_eq!(*tried.borrow(), ["claude", "claude:work"]);
+        assert_eq!(expires(&ready), [("claude:work".to_string(), Ok(LIVE))]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The real `claude_renew`, against a stand-in `claude` that records how
+    /// it was run. The only test that sets `CLAUDE_CLI_PATH`; nothing else
+    /// reads it.
+    #[cfg(unix)]
+    #[test]
+    fn renew_runs_claude_usage_isolated_for_the_right_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("renew-cli");
+        let log = dir.join("log");
+        let fake = dir.join("claude");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\n{{ echo \"args=$*\"; echo \"cwd=$(pwd)\"; echo \"dir=${{CLAUDE_CONFIG_DIR-unset}}\"; \
+                 echo \"key=${{ANTHROPIC_API_KEY-unset}}\"; echo \"upd=$DISABLE_AUTOUPDATER\"; }} > '{}'\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("CLAUDE_CLI_PATH", &fake);
+        std::env::set_var("ANTHROPIC_API_KEY", "must-not-reach-claude");
+
+        let login = ClaudeLogin {
+            id: "claude:work".into(),
+            name: "Claude (work)".into(),
+            services: vec!["a".into(), "b".into()],
+            config_dirs: vec![Some("/x/.claude-work".into()), Some("/x/.claude-work/".into())],
+            file: dir.join(".credentials.json"),
+            cli: "claude".into(),
+        };
+        // The second Keychain spelling held it, so that spelling is passed.
+        claude_renew(&login, ClaudeSource::Keychain(1));
+        let ran = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            ran.contains("args=-p /usage --setting-sources  --strict-mcp-config --no-session-persistence"),
+            "{ran}"
+        );
+        assert!(ran.contains("dir=/x/.claude-work/\n"), "{ran}");
+        assert!(ran.contains("key=unset"), "{ran}");
+        assert!(ran.contains("upd=1"), "{ran}");
+        let cwd = std::fs::canonicalize(claude_renew_dir().unwrap()).unwrap();
+        assert!(ran.contains(&format!("cwd={}\n", cwd.display())), "{ran}");
+
+        // The default sign-in runs without CLAUDE_CONFIG_DIR, even when Copia
+        // has one.
+        std::fs::remove_file(&log).unwrap();
+        std::env::set_var("CLAUDE_CONFIG_DIR", "/elsewhere");
+        let default = ClaudeLogin { id: "claude".into(), config_dirs: vec![None], ..login.clone() };
+        claude_renew(&default, ClaudeSource::Keychain(0));
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
+        assert!(std::fs::read_to_string(&log).unwrap().contains("dir=unset"));
+
+        // A relative folder, or (on macOS) a sign-in read from a file, is
+        // not renewed.
+        std::fs::remove_file(&log).unwrap();
+        let relative = ClaudeLogin { config_dirs: vec![Some("profiles/work".into())], ..login.clone() };
+        claude_renew(&relative, ClaudeSource::Keychain(0));
+        if cfg!(target_os = "macos") {
+            claude_renew(&login, ClaudeSource::File);
+        }
+        assert!(!log.exists());
+
+        std::env::remove_var("CLAUDE_CLI_PATH");
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn renew_backoff_grows_to_an_hour() {
+        let waits: Vec<u64> = (1..=7).map(claude_renew_wait).collect();
+        assert_eq!(waits, [300, 600, 1200, 2400, 3600, 3600, 3600]);
     }
 }
 
