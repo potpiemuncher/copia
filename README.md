@@ -205,11 +205,14 @@ Things to know:
   tools call and can change without notice.
 - Copia never refreshes tokens itself. Claude Code's access token lasts about
   eight hours and only Claude Code renews it, so if you have not run `claude`
-  lately Copia runs `claude auth status` (auto-update off, with that sign-in's
-  `CLAUDE_CONFIG_DIR`), which has Claude Code renew and save it, then reads it
-  again. (`$CLAUDE_CLI_PATH`, else `PATH`, else `~/.local/bin`,
-  `~/.claude/local`, `/opt/homebrew/bin` or `/usr/local/bin`.) If that fails,
-  or for any other tool whose token ages out, the bar is replaced by
+  lately Copia runs `claude -p /usage` once for that sign-in (in an empty temp
+  folder, auto-update off, with that sign-in's `CLAUDE_CONFIG_DIR`). Claude
+  Code answers that itself, with no model call, and renews and saves the token
+  on the way; Copia then reads it again. (`$CLAUDE_CLI_PATH`, else `PATH`,
+  else `~/.local/bin`, `~/.claude/local`, `/opt/homebrew/bin` or
+  `/usr/local/bin`.) If that fails it is not retried for the same token until
+  you press Refresh, and the bar, like any other tool's whose token ages out,
+  is replaced by
   "sign-in expired — run `claude` once to renew it" (or `codex`, `agy`).
   Antigravity refreshes are run with auto-update disabled and `SSH_CONNECTION`
   set so a lapsed sign-in does not launch a browser window (with Unix
