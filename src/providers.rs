@@ -500,27 +500,31 @@ fn claude_renew(login: &ClaudeLogin, source: ClaudeSource) {
         // On macOS Claude Code keeps the sign-in in the Keychain, so renewing
         // would not touch the file Copia read (it reads one only when the
         // Keychain refused it or has nothing).
-        ClaudeSource::File if cfg!(target_os = "macos") => return,
+        ClaudeSource::File if cfg!(target_os = "macos") => {
+            return claude_renew_log("  skipped: read from a file, not the Keychain, so claude would not renew it");
+        }
         ClaudeSource::File => 0,
-        ClaudeSource::Nowhere => return,
+        ClaudeSource::Nowhere => return claude_renew_log("  skipped: no stored sign-in was read"),
     };
     let config_dir = login.config_dirs.get(at).cloned().flatten();
     // A relative folder would mean something else from our own folder.
     if config_dir.as_deref().is_some_and(|d| Path::new(d).is_relative()) {
-        return;
+        return claude_renew_log(&format!("  skipped: relative folder {config_dir:?}"));
     }
-    let Ok(Some(claude)) = find_claude() else {
-        return;
+    let claude = match find_claude() {
+        Ok(Some(claude)) => claude,
+        Ok(None) => return claude_renew_log("  skipped: claude CLI not found"),
+        Err(e) => return claude_renew_log(&format!("  skipped: {e}")),
     };
     let Some(folder) = claude_renew_dir() else {
-        return;
+        return claude_renew_log("  skipped: could not create the renewal folder");
     };
 
     let mut env: Vec<(&str, OsString)> =
         CLAUDE_RENEW_ENV.iter().filter_map(|k| std::env::var_os(k).map(|v| (*k, v))).collect();
     env.push(("DISABLE_AUTOUPDATER", OsString::from("1")));
     // Only for an extra folder; the default sign-in runs without it.
-    if let Some(dir) = config_dir {
+    if let Some(dir) = &config_dir {
         env.push(("CLAUDE_CONFIG_DIR", dir.into()));
     }
     env.push(("PATH", claude_renew_path()));
@@ -535,7 +539,26 @@ fn claude_renew(login: &ClaudeLogin, source: ClaudeSource) {
         "--no-session-persistence".into(),
     ];
     let own_group = !std::io::stdin().is_terminal();
-    let _ = run_limited_full(&command, CLAUDE_RENEW_TIMEOUT, own_group, true, &env, Some(&folder), false, None);
+    claude_renew_log(&format!(
+        "  running {} -p /usage with CLAUDE_CONFIG_DIR={}",
+        claude.display(),
+        config_dir.as_deref().unwrap_or("(unset)")
+    ));
+    let started = std::time::Instant::now();
+    let result = run_limited_full(&command, CLAUDE_RENEW_TIMEOUT, own_group, true, &env, Some(&folder), true, None);
+    let took = started.elapsed().as_secs_f32();
+    claude_renew_log(&match result {
+        Ok(out) => format!(
+            "  claude {} after {took:.1}s; stdout: {}; stderr: {}",
+            out.status,
+            log_snippet(&out.stdout),
+            log_snippet(&out.stderr)
+        ),
+        Err(RunError::TimedOut { message, stderr }) => {
+            format!("  {message}; stderr: {}", log_snippet(&stderr))
+        }
+        Err(e) => format!("  failed after {took:.1}s: {}", e.into_message()),
+    });
 }
 
 /// Copia's `PATH` plus the folders a Finder-started app (bare `PATH`) would
@@ -632,6 +655,69 @@ fn claude_renew_due(key: &str, stale: u64, now: u64) -> bool {
 /// A renewal worked: forget its failures.
 fn claude_renew_worked(key: &str) {
     CLAUDE_RENEW_TRIED.lock().unwrap_or_else(|e| e.into_inner()).retain(|t| t.key != key);
+}
+
+/// Past this size the renewal log is moved to `claude-renew.old.log` and a
+/// new one started, so it never grows past twice this.
+const CLAUDE_RENEW_LOG_LIMIT: u64 = 256 * 1024;
+
+/// Where renewal attempts are written down: `claude-renew.log` in Copia's
+/// cache folder (`~/Library/Caches/copia` on macOS). It holds no tokens:
+/// only where a sign-in is stored, when it ran out, and what `claude` did.
+fn claude_renew_log_path() -> Option<PathBuf> {
+    Some(dirs::cache_dir()?.join("copia").join("claude-renew.log"))
+}
+
+/// Add a line to the renewal log. Failing to write it never stops anything.
+#[cfg(not(test))]
+fn claude_renew_log(line: &str) {
+    use std::io::Write;
+    let Some(path) = claude_renew_log_path() else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > CLAUDE_RENEW_LOG_LIMIT) {
+        let _ = std::fs::rename(&path, path.with_extension("old.log"));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    if let Ok(mut file) = options.open(&path) {
+        let _ = writeln!(file, "{} [{}] {line}", utc_stamp(now_secs()), std::process::id());
+    }
+}
+
+/// Tests leave the person's log alone.
+#[cfg(test)]
+fn claude_renew_log(_line: &str) {}
+
+/// `secs` since 1970 as `2026-12-05 09:30:38Z`.
+fn utc_stamp(secs: u64) -> String {
+    // Howard Hinnant's days-to-civil.
+    let days = (secs / 86_400) as i64 + 719_468;
+    let era = days.div_euclid(146_097);
+    let doe = days.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let t = secs % 86_400;
+    format!("{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}Z", t / 3600, t / 60 % 60, t % 60)
+}
+
+/// A command's output for the log: its first 400 characters on one line.
+fn log_snippet(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut one_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() > 400 {
+        one_line = one_line.chars().take(400).collect::<String>() + "…";
+    }
+    one_line
 }
 
 /// Find the `claude` CLI: `$CLAUDE_CLI_PATH`, then `PATH`, then where its
@@ -761,10 +847,28 @@ fn claude_ready_with(
                 if !claude_renew_due(&key, stale, now) {
                     continue;
                 }
+                claude_renew_log(&format!(
+                    "{} ({key}) ran out at {}; renewing",
+                    login.name,
+                    if stale == 0 { "an unknown time".into() } else { utc_stamp(stale / 1000) }
+                ));
                 renew(login, *source);
                 let (creds, source) = claude_creds(login);
                 read[i].1 = creds;
                 read[i].2 = source;
+                let outcome = match &read[i].1 {
+                    Err(e) => format!("could not read it again: {e}"),
+                    Ok(None) => "no sign-in found when read again".into(),
+                    Ok(Some(c)) => match claude_expires_ms(c) {
+                        Some(ms) if ms == stale => "still the same expired token".into(),
+                        Some(ms) => format!("token now runs out at {}", utc_stamp(ms / 1000)),
+                        None => "token has no expiry".into(),
+                    },
+                };
+                claude_renew_log(&format!(
+                    "  {}: {outcome}",
+                    if expired(&read[i].1) { "not renewed" } else { "renewed" }
+                ));
                 if !expired(&read[i].1) {
                     claude_renew_worked(&key);
                     shown = Some(i);
@@ -819,45 +923,76 @@ fn claude(creds: ClaudeCreds, cli: &str) -> Fetched {
     Ok(Some(quotas))
 }
 
-/// On macOS Claude Code keeps its login in the Keychain. It is read through
-/// Security.framework, so macOS asks on Copia's behalf and an "Always Allow"
-/// trusts Copia's own binary. (Running `/usr/bin/security` instead would make
-/// that approval cover every program that can run `security`.) Each sign-in
-/// is its own item, so each is asked about once.
+/// On macOS Claude Code keeps its login in the Keychain, and reads and
+/// writes it with `/usr/bin/security`, so that tool is on the item's access
+/// list. Copia reads it the same way. Asking through Security.framework
+/// instead would make macOS ask on Copia's behalf, and every time Claude Code
+/// saves a renewed token (about every 8 hours) it resets the item's partition
+/// list to Apple's tools only, so the person would be asked again each time,
+/// and the read would wait on that dialog, holding up every other bar.
+/// Reading through `security` gives nothing new access: any program can
+/// already run it.
 ///
-/// If the person clicks Deny, asking again on every timed refresh would bring
+/// If macOS asks anyway (an item Claude Code did not write) and the person
+/// clicks Deny or leaves it, asking again on every timed refresh would bring
 /// the dialog back every few minutes, so Copia stops asking for that item
 /// until they press Refresh (see `ask_keychain_again`).
 #[cfg(target_os = "macos")]
 fn claude_keychain(service: &str) -> Result<Option<Value>, String> {
-    use security_framework::item::{ItemClass, ItemSearchOptions, SearchResult};
+    use std::io::IsTerminal;
     const DENIED: &str = "Keychain access denied — press Refresh to be asked again";
-    // errSecUserCanceled, errSecAuthFailed: the person said no.
-    const REFUSALS: [i32; 2] = [-128, -25293];
+    /// Long enough to answer a dialog, short enough not to hold up the rest.
+    const TIMEOUT: Duration = Duration::from_secs(30);
+    /// errSecItemNotFound, as `security`'s exit status.
+    const NOT_FOUND: i32 = 44;
 
     let denied = || KEYCHAIN_DENIED.lock().unwrap_or_else(|e| e.into_inner());
     if denied().iter().any(|s| s == service) {
         return Err(DENIED.into());
     }
-    let found = match ItemSearchOptions::new()
-        .class(ItemClass::generic_password())
-        .service(service)
-        .load_data(true)
-        .limit(1)
-        .search()
-    {
-        Ok(found) => found,
-        Err(e) if REFUSALS.contains(&e.code()) => {
+    let command = [
+        "/usr/bin/security".to_string(),
+        "find-generic-password".into(),
+        "-s".into(),
+        service.into(),
+        "-w".into(),
+    ];
+    let own_group = !std::io::stdin().is_terminal();
+    let out = match run_limited_with(&command, TIMEOUT, own_group, &[], None, true, None) {
+        Ok(out) => out,
+        // Nobody answered the dialog.
+        Err(RunError::TimedOut { .. }) => {
             denied().push(service.to_string());
             return Err(DENIED.into());
         }
-        // Not found, locked, no UI available…: try the file instead.
+        // Could not run it: try the file instead.
         Err(_) => return Ok(None),
     };
-    Ok(match found.into_iter().next() {
-        Some(SearchResult::Data(data)) => serde_json::from_slice(&data).ok(),
-        _ => None,
-    })
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).to_lowercase();
+        if out.status.code() != Some(NOT_FOUND) && (stderr.contains("cancel") || stderr.contains("denied")) {
+            denied().push(service.to_string());
+            return Err(DENIED.into());
+        }
+        // Not found, locked…: try the file instead.
+        return Ok(None);
+    }
+    Ok(keychain_secret_json(&out.stdout))
+}
+
+/// What `security … -w` printed, as JSON. It prints the secret as text, or
+/// as hex when the secret is not printable text.
+fn keychain_secret_json(stdout: &[u8]) -> Option<Value> {
+    let text = std::str::from_utf8(stdout).ok()?.trim();
+    if let Ok(value) = serde_json::from_str(text) {
+        return Some(value);
+    }
+    if text.len() % 2 != 0 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let bytes: Option<Vec<u8>> =
+        (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok()).collect();
+    serde_json::from_slice(&bytes?).ok()
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -2937,6 +3072,25 @@ mod claude_tests {
         std::env::remove_var("CLAUDE_CLI_PATH");
         std::env::remove_var("ANTHROPIC_API_KEY");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn keychain_secret_is_read_as_text_or_hex() {
+        let json = br#"{"claudeAiOauth":{"accessToken":"t"}}"#;
+        assert_eq!(keychain_secret_json(&[json.as_slice(), b"\n"].concat()).unwrap()["claudeAiOauth"]["accessToken"], "t");
+        let hex: String = json.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(keychain_secret_json(hex.as_bytes()).unwrap()["claudeAiOauth"]["accessToken"], "t");
+        assert_eq!(keychain_secret_json(b"not json"), None);
+        assert_eq!(keychain_secret_json(b"abc"), None);
+    }
+
+    #[test]
+        fn renew_log_lines_are_readable() {
+        assert_eq!(utc_stamp(0), "1970-01-01 00:00:00Z");
+        assert_eq!(utc_stamp(1_796_463_038), "2026-12-05 09:30:38Z");
+        assert_eq!(utc_stamp(951_782_400), "2000-02-29 00:00:00Z");
+        assert_eq!(log_snippet(b"a\n  b\tc\n"), "a b c");
+        assert_eq!(log_snippet("é".repeat(500).as_bytes()).chars().count(), 401);
     }
 
     #[test]
