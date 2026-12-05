@@ -182,8 +182,10 @@ says plainly what has and has not been checked.
 
 Copia does not log in to anything. It reuses the sign-in each tool's own CLI
 already left on your computer, asks that vendor's own usage endpoint, and shows
-the answer. Credentials are read only, never written or refreshed, and each one
-is sent only to the vendor it belongs to.
+the answer. Copia only reads credentials; it never writes or refreshes them
+itself, and each one is sent only to the vendor it belongs to. (When a Claude
+sign-in has lapsed, Copia asks Claude Code to renew it, and Claude Code saves
+the new token; see below.)
 
 | Tool | Credential it reads | Asks |
 | --- | --- | --- |
@@ -203,7 +205,25 @@ Things to know:
   from the item's *Access Control* tab in Keychain Access.)
 - None of these are documented public APIs. They are what the vendors' own
   tools call and can change without notice.
-- Copia never refreshes tokens. When one ages out the bar is replaced by
+- Claude Code's access token lasts about eight hours and only Claude Code
+  renews it, so a sign-in you have not used lately is left with a dead token.
+  (Anthropic answers a dead token with "rate limited", not "signed out".)
+  Copia then runs `claude -p /usage` for that sign-in, which Claude Code
+  answers itself with no model call, renewing and saving the token on the
+  way, and reads the sign-in again. It runs with that sign-in's
+  `CLAUDE_CONFIG_DIR` (none for the default), without your Claude settings,
+  hooks, plugins or MCP servers, saves no session, runs in
+  `<cache>/copia/claude-renew`, gets only a minimal environment (so an
+  `ANTHROPIC_API_KEY` or similar cannot stand in for the stored sign-in),
+  and has 60 seconds. `claude` is found at `$CLAUDE_CLI_PATH`, else on
+  `PATH`, else in `~/.local/bin`, `~/.claude/local`, `/opt/homebrew/bin` or
+  `/usr/local/bin` (Windows: `%USERPROFILE%\.local\bin\claude.exe` or
+  `%APPDATA%\npm\claude.cmd`). On macOS a sign-in Copia could only read from
+  `.credentials.json` (Keychain refused) is not renewed, nor is a config
+  folder given as a relative path. If renewal does not bring the sign-in
+  back it is tried again after 5, 10, 20 and 40 minutes, then hourly, or
+  when you press Refresh (this is remembered per Copia process). Until then
+  the bar, like any other tool's whose token ages out, is replaced by
   "sign-in expired — run `claude` once to renew it" (or `codex`, `agy`).
   Antigravity refreshes are run with auto-update disabled and `SSH_CONNECTION`
   set so a lapsed sign-in does not launch a browser window (with Unix
