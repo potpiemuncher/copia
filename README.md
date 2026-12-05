@@ -56,10 +56,8 @@ the first time. The steps below include how to get past that.
    Privacy & Security**, scroll down and click **Open Anyway**. You only do
    this once.
 4. Copia's bars appear in the menubar, at the top right.
-5. If you use Claude Code, macOS asks whether Copia may read the
-   "Claude Code-credentials" Keychain item. Choose **Always Allow**, or it
-   will ask on every refresh. If you choose **Deny**, Copia stops asking
-   until you press **Refresh**.
+5. If you use Claude Code, Copia reads its sign-in from the Keychain the
+   way Claude Code does, through `/usr/bin/security`, so macOS does not ask.
 
 ### Linux
 
@@ -196,13 +194,13 @@ the new token; see below.)
 
 Things to know:
 
-- On macOS the first Claude fetch makes the system ask whether Copia may read
-  the Keychain item (once per Claude account). Choose *Always Allow* or it asks every refresh (after a
-  *Deny* it waits until you press Refresh). The
-  approval is for Copia's own signed app only, so a rebuilt development binary
-  asks again. (Versions before this one asked on behalf of `/usr/bin/security`,
-  which let any program read the token. If you allowed that, remove `security`
-  from the item's *Access Control* tab in Keychain Access.)
+- On macOS Copia reads Claude Code's Keychain items with `/usr/bin/security`,
+  as Claude Code itself does; that tool is already on each item's access
+  list, so there is no dialog. (Earlier versions asked on Copia's own behalf,
+  but every time Claude Code saved a renewed token macOS dropped that
+  approval and asked again.) If macOS does ask, say for an item Claude Code
+  did not write, and you deny it or leave it for 30 seconds, Copia stops
+  asking until you press Refresh.
 - None of these are documented public APIs. They are what the vendors' own
   tools call and can change without notice.
 - Claude Code's access token lasts about eight hours and only Claude Code
