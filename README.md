@@ -203,7 +203,13 @@ Things to know:
   from the item's *Access Control* tab in Keychain Access.)
 - None of these are documented public APIs. They are what the vendors' own
   tools call and can change without notice.
-- Copia never refreshes tokens. When one ages out the bar is replaced by
+- Copia never refreshes tokens itself. Claude Code's access token lasts about
+  eight hours and only Claude Code renews it, so if you have not run `claude`
+  lately Copia runs `claude auth status` (auto-update off, with that sign-in's
+  `CLAUDE_CONFIG_DIR`), which has Claude Code renew and save it, then reads it
+  again. (`$CLAUDE_CLI_PATH`, else `PATH`, else `~/.local/bin`,
+  `~/.claude/local`, `/opt/homebrew/bin` or `/usr/local/bin`.) If that fails,
+  or for any other tool whose token ages out, the bar is replaced by
   "sign-in expired — run `claude` once to renew it" (or `codex`, `agy`).
   Antigravity refreshes are run with auto-update disabled and `SSH_CONNECTION`
   set so a lapsed sign-in does not launch a browser window (with Unix

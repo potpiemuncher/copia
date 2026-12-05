@@ -3,7 +3,8 @@
 //! Every provider reads a credential that the vendor's own CLI already left on
 //! this machine, asks the vendor's own usage endpoint, and maps the answer to a
 //! list of `Quota`s. Copia never writes credentials, never refreshes them and
-//! never sends them anywhere except the vendor they belong to.
+//! never sends them anywhere except the vendor they belong to. When a stored
+//! sign-in has lapsed, Copia may run the vendor's own CLI to renew it.
 //!
 //! None of these endpoints is a documented public API. They are what the
 //! vendors' CLIs call, as catalogued by the MIT-licensed CodexBar project
@@ -289,6 +290,9 @@ struct ClaudeLogin {
     /// item after the `CLAUDE_CONFIG_DIR` text exactly as it was typed, so a
     /// folder has more than one possible name (with or without a trailing /).
     services: Vec<String>,
+    /// The `CLAUDE_CONFIG_DIR` text behind each of `services` (None for the
+    /// default sign-in), so Claude Code can be asked to renew the same item.
+    config_dirs: Vec<Option<String>>,
     /// Where Claude Code keeps the sign-in when there is no Keychain.
     file: PathBuf,
     /// What to run to renew it.
@@ -315,6 +319,7 @@ fn claude_logins_in(config: &Config, home: &std::path::Path, env_dir: Option<Pat
         id: "claude".into(),
         name: "Claude".into(),
         services: vec![CLAUDE_SERVICE.into()],
+        config_dirs: vec![None],
         file: default_dir.join(".credentials.json"),
         cli: "claude".into(),
     }];
@@ -355,6 +360,7 @@ fn claude_logins_in(config: &Config, home: &std::path::Path, env_dir: Option<Pat
             id,
             name: format!("Claude ({label})"),
             services: claude_services(&dir),
+            config_dirs: claude_dir_spellings(&dir).into_iter().map(Some).collect(),
             file: dir.join(".credentials.json"),
             cli: format!("CLAUDE_CONFIG_DIR={} claude", tilde(&dir, home)),
         });
@@ -379,11 +385,7 @@ fn claude_dir_label(dir: &std::path::Path) -> String {
 /// tried, since Copia cannot know which one was typed.
 fn claude_services(dir: &std::path::Path) -> Vec<String> {
     use sha2::{Digest, Sha256};
-    let text = dir.to_string_lossy();
-    let bare = text.trim_end_matches(['/', '\\']);
-    let mut spellings = vec![bare.to_string(), format!("{bare}{}", std::path::MAIN_SEPARATOR)];
-    spellings.dedup();
-    spellings
+    claude_dir_spellings(dir)
         .into_iter()
         .map(|s| {
             let hash = Sha256::digest(s.as_bytes());
@@ -391,6 +393,16 @@ fn claude_services(dir: &std::path::Path) -> Vec<String> {
             format!("{CLAUDE_SERVICE}-{hex}")
         })
         .collect()
+}
+
+/// The ways `dir` may have been typed as `CLAUDE_CONFIG_DIR`: without and
+/// with a trailing separator.
+fn claude_dir_spellings(dir: &std::path::Path) -> Vec<String> {
+    let text = dir.to_string_lossy();
+    let bare = text.trim_end_matches(['/', '\\']);
+    let mut spellings = vec![bare.to_string(), format!("{bare}{}", std::path::MAIN_SEPARATOR)];
+    spellings.dedup();
+    spellings
 }
 
 /// `dir` with the home folder written as ~, for messages.
@@ -409,24 +421,94 @@ fn expand_home(dir: &str, home: &std::path::Path) -> PathBuf {
     }
 }
 
-/// The stored sign-in for `login`, from the Keychain or else its file.
+/// The stored sign-in for `login`, from the Keychain or else its file, and
+/// which of `login.services` held it (0 when it came from the file).
 /// Ok(None) = no sign-in there.
-fn claude_creds(login: &ClaudeLogin) -> ClaudeCreds {
+fn claude_creds(login: &ClaudeLogin) -> (ClaudeCreds, usize) {
     let file = || read_json(login.file.clone());
     let mut refused = None;
-    for service in &login.services {
+    for (at, service) in login.services.iter().enumerate() {
         match claude_keychain(service) {
-            Ok(Some(creds)) => return Ok(Some(creds)),
+            Ok(Some(creds)) => return (Ok(Some(creds)), at),
             Ok(None) => {}
             Err(why) => refused = Some(why),
         }
     }
-    match (file(), refused) {
+    let creds = match (file(), refused) {
         (Some(creds), _) => Ok(Some(creds)),
         // Keychain refused and no file: say so rather than hide the bar.
         (None, Some(why)) => Err(why),
         (None, None) => Ok(None),
+    };
+    (creds, 0)
+}
+
+/// Whether a stored sign-in's access token has run out (or is about to).
+/// Claude Code's tokens last about eight hours and only Claude Code renews
+/// them, so one that has not been run for a while leaves a dead token behind.
+/// The usage endpoint answers a dead token with 429, not 401, so this has to
+/// be checked here rather than read from the reply.
+fn claude_expired(creds: &Value, now: u64) -> bool {
+    creds
+        .pointer("/claudeAiOauth/expiresAt")
+        .and_then(Value::as_u64)
+        .is_some_and(|ms| ms / 1000 <= now + 60)
+}
+
+const CLAUDE_RENEW_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Ask Claude Code to renew the sign-in stored for `login` (the `at`-th of
+/// its Keychain items). `claude auth status` renews a lapsed access token
+/// with the stored refresh token and saves it, the same as any other run, so
+/// Copia still never writes or refreshes credentials itself. False when
+/// `claude` could not be run.
+fn claude_renew(login: &ClaudeLogin, at: usize) -> bool {
+    use std::io::IsTerminal;
+    let Ok(Some(claude)) = find_claude() else {
+        return false;
+    };
+    let mut env = vec![("DISABLE_AUTOUPDATER", OsString::from("1"))];
+    match login.config_dirs.get(at).cloned().flatten() {
+        Some(dir) => env.push(("CLAUDE_CONFIG_DIR", dir.into())),
+        // Copia was started with CLAUDE_CONFIG_DIR, which `claude` would
+        // inherit and renew the wrong sign-in.
+        None if std::env::var_os("CLAUDE_CONFIG_DIR").is_some() => return false,
+        None => {}
     }
+    let command = [claude.to_string_lossy().into_owned(), "auth".into(), "status".into()];
+    let own_group = !std::io::stdin().is_terminal();
+    run_limited_with(&command, CLAUDE_RENEW_TIMEOUT, own_group, &env, None, false, None).is_ok()
+}
+
+/// Find the `claude` CLI: `$CLAUDE_CLI_PATH`, then `PATH`, then where its
+/// installers put it (a GUI app on macOS starts with a minimal `PATH`).
+fn find_claude() -> Result<Option<PathBuf>, String> {
+    let override_path = std::env::var_os("CLAUDE_CLI_PATH");
+    let path_var = std::env::var_os("PATH");
+    let home = dirs::home_dir();
+    #[cfg(unix)]
+    let fallbacks: Vec<PathBuf> = [
+        home.as_ref().map(|h| h.join(".local/bin/claude")),
+        home.as_ref().map(|h| h.join(".claude/local/claude")),
+        Some(PathBuf::from("/opt/homebrew/bin/claude")),
+        Some(PathBuf::from("/usr/local/bin/claude")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    #[cfg(windows)]
+    let fallbacks: Vec<PathBuf> =
+        home.as_ref().map(|h| h.join(".local").join("bin").join("claude.exe")).into_iter().collect();
+    let exe_names: &[&str] = if cfg!(windows) { &["claude.exe"] } else { &["claude"] };
+    find_cli_in(
+        "CLAUDE_CLI_PATH",
+        "claude",
+        override_path.as_deref(),
+        exe_names,
+        path_var.as_deref(),
+        home.as_deref(),
+        &fallbacks,
+    )
 }
 
 /// Which account a sign-in belongs to, so the same account signed in from
@@ -458,11 +540,24 @@ fn claude_all(logins: Vec<ClaudeLogin>) -> Vec<(String, String, Fetched)> {
 type ClaudeCreds = Result<Option<Value>, String>;
 
 /// (id, name, renew command, credentials) for each sign-in worth showing.
+/// A sign-in whose token has run out is renewed through Claude Code first;
+/// one that is still dead after that is reported as expired.
 fn claude_ready(logins: Vec<ClaudeLogin>) -> Vec<(String, String, String, ClaudeCreds)> {
+    claude_ready_with(logins, now_secs, claude_renew)
+}
+
+fn claude_ready_with(
+    logins: Vec<ClaudeLogin>,
+    now: impl Fn() -> u64,
+    renew: impl Fn(&ClaudeLogin, usize) -> bool,
+) -> Vec<(String, String, String, ClaudeCreds)> {
     let mut accounts = Vec::new();
     let mut ready = Vec::new();
     for login in logins {
-        let creds = claude_creds(&login);
+        let (mut creds, at) = claude_creds(&login);
+        if matches!(&creds, Ok(Some(c)) if claude_expired(c, now())) && renew(&login, at) {
+            creds = claude_creds(&login).0;
+        }
         if let Ok(Some(account)) = creds.as_ref().map(|c| c.as_ref().and_then(claude_account)) {
             if accounts.contains(&account) {
                 continue;
@@ -471,6 +566,9 @@ fn claude_ready(logins: Vec<ClaudeLogin>) -> Vec<(String, String, String, Claude
         }
         if login.id != "claude" && matches!(creds, Ok(None)) {
             continue;
+        }
+        if matches!(&creds, Ok(Some(c)) if claude_expired(c, now())) {
+            creds = Err(stale("HTTP 401".into(), &login.cli));
         }
         ready.push((login.id, login.name, login.cli, creds));
     }
@@ -2387,6 +2485,7 @@ mod claude_tests {
                 name: id.into(),
                 // No such Keychain item, so the file is read.
                 services: vec![format!("copia-test-missing-{}", std::process::id())],
+                config_dirs: vec![None],
                 file,
                 cli: "claude".into(),
             }
@@ -2409,12 +2508,64 @@ mod claude_tests {
             id: "claude".into(),
             name: "Claude".into(),
             services: vec![format!("copia-test-missing-{}", std::process::id())],
+            config_dirs: vec![None],
             file: dir.join(".credentials.json"),
             cli: "claude".into(),
         }]);
         assert_eq!(ready.len(), 1);
         let (.., cli, creds) = ready.into_iter().next().unwrap();
         assert!(matches!(claude(creds, &cli), Ok(None)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn expired_sign_in_is_renewed_through_claude_or_reported() {
+        let dir = scratch("expired");
+        let file = dir.join(".credentials.json");
+        let write = |expires_ms: u64| {
+            let creds = json!({ "claudeAiOauth": {
+                "accessToken": "t", "accountUuid": "a", "expiresAt": expires_ms
+            }});
+            std::fs::write(&file, creds.to_string()).unwrap();
+        };
+        let login = || ClaudeLogin {
+            id: "claude:work".into(),
+            name: "Claude (work)".into(),
+            services: vec![format!("copia-test-missing-{}", std::process::id())],
+            config_dirs: vec![Some("/x/.claude-work".into())],
+            file: file.clone(),
+            cli: "CLAUDE_CONFIG_DIR=~/.claude-work claude".into(),
+        };
+        let now = || 1_000_000;
+        let token = |ready: Vec<(String, String, String, ClaudeCreds)>| {
+            let (.., creds) = ready.into_iter().next().unwrap();
+            creds.map(|c| c.unwrap()["claudeAiOauth"]["expiresAt"].as_u64().unwrap())
+        };
+
+        // Still valid: Claude Code is left alone.
+        write(2_000_000_000);
+        let ready = claude_ready_with(vec![login()], now, |_, _| panic!("renewed a live token"));
+        assert_eq!(token(ready), Ok(2_000_000_000));
+
+        // Run out: Claude Code renews it (for the right folder) and the new
+        // token is read back.
+        write(500_000_000);
+        let asked = std::cell::Cell::new(None);
+        let ready = claude_ready_with(vec![login()], now, |l, at| {
+            asked.set(l.config_dirs[at].clone());
+            write(1_100_000_000);
+            true
+        });
+        assert_eq!(asked.take().as_deref(), Some("/x/.claude-work"));
+        assert_eq!(token(ready), Ok(1_100_000_000));
+
+        // Renewal failed: say so instead of asking the endpoint.
+        write(500_000_000);
+        let ready = claude_ready_with(vec![login()], now, |_, _| false);
+        assert_eq!(
+            token(ready),
+            Err("sign-in expired — run `CLAUDE_CONFIG_DIR=~/.claude-work claude` once to renew it".into())
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
