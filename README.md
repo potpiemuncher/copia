@@ -225,6 +225,9 @@ Things to know:
   when you press Refresh (this is remembered per Copia process). Until then
   the bar, like any other tool's whose token ages out, is replaced by
   "sign-in expired — run `claude` once to renew it" (or `codex`, `agy`).
+  Each renewal attempt, what `claude` printed and whether it worked is
+  written to `claude-renew.log` in Copia's cache folder
+  (`~/Library/Caches/copia` on macOS); it holds no tokens.
   Antigravity refreshes are run with auto-update disabled and `SSH_CONNECTION`
   set so a lapsed sign-in does not launch a browser window (with Unix
   `open`/`xdg-open` stubs as a backstop; Windows has not been live-tested).
