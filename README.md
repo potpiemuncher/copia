@@ -234,7 +234,8 @@ Things to know:
   credential itself: it runs the vendor's own CLI (`agy`, `opencode`) and
   reads the answer.
   Those CLIs look after their own sign-in and may renew it while answering,
-  as they do whenever you use them.
+  as they do whenever you use them. For OpenCode, its own service swaps the
+  stored token for a fresh one when it is within five minutes of expiring.
 - OpenCode Go is the one provider with a vendor-documented usage endpoint, and
   Copia follows that documentation. OpenCode v1 kept the Go key in
   `auth.json`; OpenCode v2 keeps credentials in its own store, so Copia asks
